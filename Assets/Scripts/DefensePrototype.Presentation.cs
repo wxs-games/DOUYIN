@@ -9,13 +9,21 @@ namespace Douyin.Prototype
         private const float ContentHeight = 960f;
         private const float ContentTop = (LayoutHeight - ContentHeight) * 0.5f;
         private const float PortraitCameraSize = 6.825f;
-        private const float BattleHudBottom = 193f;
+        private const float BattleHudHeight = 78f;
+        private const float BattleHudLineHeight = 30f;
         private GUIStyle captionStyle;
         private GUIStyle statusStyle;
+        private GUIStyle compactHudHintStyle;
         private GUIStyle labelStyle;
         private GUIStyle titleStyle;
+        private GUIStyle waveTransitionStyle;
         private GUIStyle buttonStyle;
+        private GUIStyle weaponCardCaptionStyle;
         private GUIStyle primaryButtonStyle;
+        private GUIStyle homeStageTitleStyle;
+        private GUIStyle homeWeaponTitleStyle;
+        private GUIStyle homeWeaponCaptionStyle;
+        private GUIStyle homeWeaponStatusStyle;
         private bool choosingStage;
 
         private void CreateArena()
@@ -81,7 +89,7 @@ namespace Douyin.Prototype
             return new Rect((width - contentWidth) * 0.5f, (height - contentHeight) * 0.5f, contentWidth, contentHeight);
         }
 
-        private static Sprite MakeSprite(bool round)
+        private static Sprite MakeSprite(bool round, float edgeSoftness = 1f)
         {
             const int size = 32;
             Texture2D texture = new Texture2D(size, size, TextureFormat.RGBA32, false);
@@ -91,7 +99,7 @@ namespace Douyin.Prototype
                 for (int x = 0; x < size; x++)
                 {
                     float distance = new Vector2(x + 0.5f - size / 2f, y + 0.5f - size / 2f).magnitude;
-                    byte alpha = round ? (byte)(255f * Mathf.Clamp01(size / 2f - distance)) : (byte)255;
+                    byte alpha = round ? (byte)(255f * Mathf.Clamp01((size / 2f - distance) / edgeSoftness)) : (byte)255;
                     pixels[y * size + x] = new Color32(255, 255, 255, alpha);
                 }
             }
@@ -126,14 +134,44 @@ namespace Douyin.Prototype
 
         private void OnDestroy()
         {
+            if (mortarArcMaterial != null)
+                Destroy(mortarArcMaterial);
             ReleaseDouyinAd();
             ReleaseVehiclePaint();
+            ReleaseInterfacePalette();
+            Destroy(salvageIcon);
+            if (battlefieldPalette != null)
+                Destroy(battlefieldPalette);
+            foreach (Material palette in enemyPalettes)
+                if (palette != null)
+                    Destroy(palette);
+            if (hoverMaterial != null)
+                Destroy(hoverMaterial);
             if (supportLiftMaterial != null)
                 Destroy(supportLiftMaterial);
+            if (buildCarrierStride != null)
+                Destroy(buildCarrierStride);
+            foreach (Sprite[] frames in hordeArt.Values)
+                if (frames != null)
+                    foreach (Sprite frame in frames)
+                        Destroy(frame);
+            foreach (Material material in hordeMotionMaterials.Values)
+                if (material != null)
+                    Destroy(material);
+            if (hordeMesh != null)
+                Destroy(hordeMesh);
+            foreach (Material stride in beastStrideMaterials)
+                if (stride != null)
+                    Destroy(stride);
             if (sniperReticleArt != null)
             {
                 Destroy(sniperReticleArt.texture);
                 Destroy(sniperReticleArt);
+            }
+            if (impactRing != null)
+            {
+                Destroy(impactRing[0].texture);
+                Destroy(impactRing[0]);
             }
             if (!ownsSprites)
                 return;
@@ -159,9 +197,7 @@ namespace Douyin.Prototype
             if (scale <= 0f)
                 return;
 
-            Rect safeArea = Screen.safeArea;
-            float safeTop = Mathf.Clamp((Screen.height - safeArea.yMax - viewport.yMin) / scale, 0f, ContentTop);
-            float safeBottom = Mathf.Clamp((safeArea.yMin - viewport.yMin) / scale, 0f, ContentTop);
+            GetPortraitSafeInsets(viewport, scale, out float safeTop, out float safeBottom);
             Vector3 position = new Vector3(viewport.x, viewport.y, 0f);
             Matrix4x4 previousMatrix = GUI.matrix;
             GUI.matrix = Matrix4x4.TRS(position, Quaternion.identity, new Vector3(scale, scale, 1f));
@@ -171,6 +207,9 @@ namespace Douyin.Prototype
             bool wasEnabled = GUI.enabled;
             bool workshopPrompt = state == RunState.Ready && workshopSupplyRequest.HasValue;
             GUI.enabled = wasEnabled && activeAd == RewardAd.None && !DouyinAdFailed && !workshopPrompt;
+#if UNITY_EDITOR
+            GUI.enabled &= battleReplay == null;
+#endif
             if (state == RunState.Ready)
             {
                 Fill(new Rect(0f, 0f, LayoutWidth, LayoutHeight), Ink);
@@ -179,17 +218,24 @@ namespace Douyin.Prototype
             }
             else
             {
-                DrawHud(safeTop);
+                DrawHud(safeBottom);
+                DrawMortarHoldFeedback(viewport, scale);
                 if (IsWeaponReveal && state == RunState.Fighting)
                     DrawWeaponReveal();
-                if (state == RunState.Choosing || state == RunState.Paused || state == RunState.Won || state == RunState.Lost)
+                if (state == RunState.BetweenWaves)
+                    DrawWaveTransition();
+                if (state == RunState.Paused || state == RunState.ChoosingSupport || state == RunState.ChoosingWaveControl ||
+                    state == RunState.Choosing ||
+                    state == RunState.Won || state == RunState.Lost)
                 {
                     DrawFullShade();
                     BeginCenteredContent();
                     switch (state)
                     {
                         case RunState.Choosing: DrawUpgrades(); break;
-                        case RunState.Paused: DrawPause(); break;
+                        case RunState.ChoosingSupport: DrawSupportUnlock(); break;
+                        case RunState.ChoosingWaveControl: DrawWaveControlChoice(); break;
+                        case RunState.Paused: DrawBattlePause(); break;
                         case RunState.Won:
                         case RunState.Lost: DrawResults(state == RunState.Won); break;
                     }
@@ -259,14 +305,45 @@ namespace Douyin.Prototype
                 return;
             }
 
-            if (state == RunState.Choosing && input.keyCode >= KeyCode.Alpha1 && input.keyCode <= KeyCode.Alpha3)
+            bool pauseKey = input.keyCode == KeyCode.Escape || input.keyCode == KeyCode.P;
+            if (state == RunState.Paused && pauseKey)
             {
-                PickUpgrade(input.keyCode - KeyCode.Alpha1);
+                ResumeBattle();
                 input.Use();
             }
-            else if (state == RunState.Paused && (input.keyCode == KeyCode.Escape || input.keyCode == KeyCode.Return))
+            else if ((state == RunState.Fighting || state == RunState.BetweenWaves) && pauseKey)
             {
-                ContinueNextWave();
+                PauseBattle();
+                input.Use();
+            }
+            else if (state == RunState.Paused && input.keyCode >= KeyCode.Alpha1 && input.keyCode <= KeyCode.Alpha3)
+            {
+                SelectControlWeapon(input.keyCode - KeyCode.Alpha1);
+                input.Use();
+            }
+            else if (state == RunState.ChoosingWaveControl &&
+                (input.keyCode == KeyCode.Escape || (input.keyCode >= KeyCode.Alpha1 && input.keyCode <= KeyCode.Alpha3)))
+            {
+                SelectWaveControlWeapon(input.keyCode == KeyCode.Escape ? selectedWeapon : input.keyCode - KeyCode.Alpha1);
+                input.Use();
+            }
+            else if (state == RunState.ChoosingSupport && (input.keyCode == KeyCode.Alpha1 || input.keyCode == KeyCode.Alpha2))
+            {
+                SelectFirstSupportWeapon(OpeningSupportOption(input.keyCode - KeyCode.Alpha1));
+                input.Use();
+            }
+            else if (state == RunState.Choosing && input.keyCode >= KeyCode.Alpha1 && input.keyCode <= KeyCode.Alpha3)
+            {
+                int index = input.keyCode - KeyCode.Alpha1;
+                if (selectedUpgradeCard >= 0)
+                    AssignUpgrade(index);
+                else
+                    PickUpgrade(index);
+                input.Use();
+            }
+            else if (state == RunState.Choosing && input.keyCode == KeyCode.Escape && selectedUpgradeCard >= 0)
+            {
+                selectedUpgradeCard = -1;
                 input.Use();
             }
             else if (state == RunState.Ready && choosingStage && input.keyCode == KeyCode.Escape)
@@ -276,7 +353,7 @@ namespace Douyin.Prototype
             }
             else if (state == RunState.Ready && !choosingStage && (input.keyCode == KeyCode.Return || input.keyCode == KeyCode.Space))
             {
-                ResetRun();
+                StartBattleFromBase();
                 input.Use();
             }
         }
@@ -287,83 +364,100 @@ namespace Douyin.Prototype
                 return;
 
             Font font = Resources.Load<Font>("GateDefenseUI");
-            captionStyle = new GUIStyle(GUI.skin.label) { font = font, fontSize = 19, alignment = TextAnchor.MiddleLeft };
-            captionStyle.normal.textColor = new Color32(182, 200, 210, 255);
+            captionStyle = new GUIStyle(GUIStyle.none)
+            {
+                font = font, fontSize = 19, alignment = TextAnchor.MiddleLeft, clipping = TextClipping.Clip
+            };
+            captionStyle.normal.textColor = Vibe20.Ivory;
             statusStyle = new GUIStyle(captionStyle) { alignment = TextAnchor.MiddleRight };
+            compactHudHintStyle = new GUIStyle(statusStyle) { fontSize = 16 };
             labelStyle = new GUIStyle(captionStyle) { fontSize = 24, fontStyle = FontStyle.Bold };
-            labelStyle.normal.textColor = Color.white;
+            labelStyle.normal.textColor = Vibe20.Ivory;
             titleStyle = new GUIStyle(labelStyle) { fontSize = 42 };
+            waveTransitionStyle = new GUIStyle(titleStyle) { alignment = TextAnchor.MiddleCenter };
             buttonStyle = new GUIStyle(GUIStyle.none)
             {
                 font = font, fontSize = 23, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleCenter
             };
-            buttonStyle.normal.textColor = Color.white;
-            buttonStyle.hover.textColor = Color.white;
-            buttonStyle.active.textColor = Color.white;
+            buttonStyle.normal.textColor = Vibe20.Ivory;
+            buttonStyle.hover.textColor = Vibe20.Ivory;
+            buttonStyle.active.textColor = Vibe20.Ivory;
+            weaponCardCaptionStyle = new GUIStyle(captionStyle) { fontSize = 17, alignment = TextAnchor.MiddleCenter };
+            homeWeaponTitleStyle = new GUIStyle(buttonStyle) { fontSize = 28 };
+            homeWeaponCaptionStyle = new GUIStyle(weaponCardCaptionStyle) { clipping = TextClipping.Overflow };
+            homeWeaponStatusStyle = new GUIStyle(homeWeaponCaptionStyle) { fontSize = 18, fontStyle = FontStyle.Bold };
             primaryButtonStyle = new GUIStyle(labelStyle) { fontSize = 30, alignment = TextAnchor.MiddleCenter };
             primaryButtonStyle.normal.textColor = Ink;
+            homeStageTitleStyle = new GUIStyle(labelStyle) { fontSize = 32, clipping = TextClipping.Clip };
             InitializePanelSkins();
         }
 
         private void DrawBase(float safeTop, float safeBottom)
         {
-            float headerY = Mathf.Max(105f, safeTop + 14f);
-            Fill(new Rect(30, headerY + 9, 4, 55), Amber);
-            GUI.Label(new Rect(49, headerY, 225, 58), "边界防线", titleStyle);
+            const float margin = 32f;
+            const float startHeight = 80f;
+            float headerY = Mathf.Max(87f, safeTop + 14f);
+            Fill(new Rect(margin, headerY + 12f, 4f, 41f), Vibe20.Gold);
+            GUI.Label(new Rect(48f, headerY, 214f, 63f), "边界防线", titleStyle);
 
-            float footerY = LayoutHeight - 115f - Mathf.Max(safeBottom, 16f);
+            float footerY = LayoutHeight - startHeight - Mathf.Max(56f, safeBottom + 20f);
             if (choosingStage)
             {
-                GUI.BeginGroup(new Rect(0f, 57f, LayoutWidth, LayoutHeight - 57f));
-                DrawStagePicker(footerY - 57f);
-                GUI.EndGroup();
+                DrawStagePicker(footerY);
                 return;
             }
 
-            DrawPanelSkin(new Rect(27, 319, 486, 119), hudPanelSkin, Color.white);
-            GUI.Label(new Rect(48, 332, 304, 31), $"第 {stageIndex + 1} 关   ·   {CurrentStage.Name}", labelStyle);
-            GUI.Label(new Rect(49, 377, 281, 28), $"{CurrentStage.Brief}   ·   {CurrentStage.Waves} 波", captionStyle);
-            DrawButton(new Rect(374, 351, 119, 54), "选关", Mint, () =>
+            DrawPanelSkin(new Rect(margin, 318f, 476f, 104f), hudPanelSkin);
+            GUI.Label(new Rect(49f, 326f, 314f, 29f),
+                $"第 {stageIndex + 1} 关  ·  {CurrentStage.Brief}  ·  {CurrentStage.Waves} 波", captionStyle);
+            GUI.Label(new Rect(48f, 355f, 318f, 50f), CurrentStage.Name, homeStageTitleStyle);
+            DrawButton(new Rect(378f, 343f, 113f, 57f), "选关", Mint, () =>
             {
                 chapterIndex = stageIndex / ChapterSize;
                 choosingStage = true;
             });
 
-            GUI.Label(new Rect(34, 463, 214, 38), "永久强化", labelStyle);
-            DrawPanelSkin(new Rect(311, 462, 202, 40), hudPanelSkin, Color.white);
-            GUI.Label(new Rect(322, 463, 180, 36), $"持有零件  {progress.salvage}", labelStyle);
-            DrawWorkshopRow(511, "炮塔火力", "每级增加 2 点起始伤害", progress.gunRank, true);
-            DrawWorkshopRow(625, "防线加固", "每级增加 12 点防线耐久", progress.gateRank, false);
-            DrawControlWeaponPicker(751, 1);
+            DrawControlWeaponPicker(434f);
 
-            float statsY = footerY - 79f;
-            Fill(new Rect(32, statsY, 476, 1f), new Color32(99, 136, 183, 150));
-            GUI.Label(new Rect(38, statsY + 14f, 216, 38), $"起始火力  {23 + 2 * progress.gunRank}", labelStyle);
-            GUI.Label(new Rect(278, statsY + 14f, 222, 38), $"防线耐久  {Mathf.CeilToInt(MaxIntegrity)}", labelStyle);
-            DrawPrimaryAction(new Rect(27, footerY, 486, 78), "开始战斗", ResetRun);
+            float workshopY = Mathf.Min(713f, footerY - 252f);
+            GUI.Label(new Rect(margin, workshopY, 228f, 41f), "基地强化", labelStyle);
+            var balance = new Rect(328f, workshopY + 3f, 180f, 35f);
+            Fill(balance, Vibe20.Steel);
+            Fill(new Rect(balance.x, balance.y + 5f, 3f, 25f), Vibe20.Gold);
+            DrawSalvageAmount(balance, "持有", progress.salvage, captionStyle);
+            DrawWorkshopRow(workshopY + 48f, WorkshopUpgradeName(true), $"起始伤害 {23 + 2 * progress.gunRank}  ·  每级 +2",
+                progress.gunRank, true);
+            DrawWorkshopRow(workshopY + 140f, WorkshopUpgradeName(false), $"防线耐久 {Mathf.CeilToInt(MaxIntegrity)}  ·  每级 +12",
+                progress.gateRank, false);
+            string startLabel = "开始战斗";
+#if UNITY_EDITOR
+            if (battleCaptureArmed && stageIndex == TraceStage)
+                startLabel = "开始战斗 · 录制首波";
+#endif
+            DrawPrimaryAction(new Rect(margin, footerY, 476f, startHeight), startLabel, StartBattleFromBase);
         }
 
         private void DrawStagePicker(float footerY)
         {
             int chapterCount = Mathf.CeilToInt(Stages.Length / (float)ChapterSize);
-            GUI.Label(new Rect(34, 251, 210, 42), $"第 {chapterIndex + 1}/{chapterCount} 章", labelStyle);
-            DrawButton(new Rect(282, 246, 108, 48), "上一章", Mint, () => chapterIndex--, chapterIndex > 0);
-            DrawButton(new Rect(402, 246, 110, 48), "下一章", Mint, () => chapterIndex++, chapterIndex < chapterCount - 1);
+            GUI.Label(new Rect(33, 316, 204, 48), "选择关卡", homeStageTitleStyle);
+            GUI.Label(new Rect(35, 361, 185, 31), $"第 {chapterIndex + 1}/{chapterCount} 章", captionStyle);
+            DrawButton(new Rect(280, 333, 106, 54), "上一章", Mint, () => chapterIndex--, chapterIndex > 0);
+            DrawButton(new Rect(397, 333, 111, 54), "下一章", Mint, () => chapterIndex++, chapterIndex < chapterCount - 1);
 
             int firstStage = chapterIndex * ChapterSize;
             for (int i = firstStage; i < Mathf.Min(firstStage + ChapterSize, Stages.Length); i++)
             {
                 Stage stage = Stages[i];
-                Rect panel = new Rect(28, 312 + (i - firstStage) * 74, 484, 66);
+                Rect panel = new Rect(32, 410 + (i - firstStage) * 91, 476, 79);
                 bool unlocked = i <= UnlockedStage;
                 bool selected = i == stageIndex;
-                Color rowTint = selected ? Color.white : unlocked ? new Color(0.88f, 0.94f, 1f) : new Color(0.56f, 0.63f, 0.68f);
-                DrawPanelSkin(panel, selected ? actionPanelSkin : listPanelSkin, rowTint);
+                DrawPanelSkin(panel, selected ? actionPanelSkin : unlocked ? listPanelSkin : PanelSkin.Disabled);
 
-                GUI.Label(new Rect(50, panel.y + 7, 296, 27), $"{i + 1:00}   {stage.Name}", labelStyle);
-                GUI.Label(new Rect(51, panel.y + 35, 295, 23), $"{stage.Brief}   ·   {stage.Waves} 波", captionStyle);
-                string status = !unlocked ? "未解锁" : i < progress.clearedStages ? "已通关" : "可战斗";
-                GUI.Label(new Rect(374, panel.y + 18, 98, 30), status, statusStyle);
+                GUI.Label(new Rect(50, panel.y + 9, 299, 32), $"{i + 1:00}   {stage.Name}", labelStyle);
+                GUI.Label(new Rect(51, panel.y + 42, 295, 30), $"{stage.Brief}   ·   {stage.Waves} 波", captionStyle);
+                string status = selected ? "当前关卡" : !unlocked ? "未解锁" : i < progress.clearedStages ? "已通关" : "可战斗";
+                GUI.Label(new Rect(368, panel.y + 24, 118, 32), status, statusStyle);
                 if (unlocked && GUI.Button(panel, GUIContent.none, GUIStyle.none))
                 {
                     PlayUiSound(UiSound.Click);
@@ -372,27 +466,28 @@ namespace Douyin.Prototype
                 }
             }
 
-            DrawButton(new Rect(28, footerY, 484, 67), "返回备战", Amber, () => choosingStage = false);
+            DrawButton(new Rect(32, footerY, 476, 80), "返回备战", Mint, () => choosingStage = false, sound: UiSound.Back);
         }
 
         private void DrawWorkshopRow(float y, string name, string description, int rank, bool gun)
         {
-            DrawPanelSkin(new Rect(27, y, 486, 101), listPanelSkin, Color.white);
-            DrawUpgradeIcon(new Rect(43, y + 17, 52, 54), gun ? Upgrade.Power : Upgrade.Mortar);
-            GUI.Label(new Rect(109, y + 9, 215, 34), $"{name}  {rank}/{MaxWorkshopRank}", labelStyle);
-            GUI.Label(new Rect(109, y + 43, 245, 26), description, captionStyle);
+            DrawPanelSkin(new Rect(32, y, 476, 80), listPanelSkin);
+            DrawUpgradeIcon(new Rect(46, y + 15, 44, 45), gun ? Upgrade.Power : Upgrade.Mortar);
+            GUI.Label(new Rect(101, y + 5, 246, 32), $"{name}  {rank}/{MaxWorkshopRank}", labelStyle);
+            GUI.Label(new Rect(101, y + 35, 245, 30), description, captionStyle);
             for (int i = 0; i < MaxWorkshopRank; i++)
-                Fill(new Rect(109 + i * 24, y + 79, 17, 5), i < rank ? Mint : new Color32(60, 86, 122, 255));
+                Fill(new Rect(103 + i * 19, y + 66, 14, 3), i < rank ? Vibe20.Mint : Vibe20.Slate);
 
             int cost = WorkshopCost(rank);
             bool capped = rank >= MaxWorkshopRank;
-            DrawButton(new Rect(373, y + 24, 120, 53), capped ? "已满级" : $"升级 {cost}",
-                Mint, () => BuyWorkshopUpgrade(gun), !capped);
+            DrawButton(new Rect(363, y + 13, 128, 54), capped ? "已满级" : "升级",
+                progress.salvage >= cost ? Mint : Amber, () => BuyWorkshopUpgrade(gun), !capped,
+                drawContent: capped ? null : face => DrawSalvageAmount(face, "升级", cost, buttonStyle));
         }
 
         private void DrawWorkshopSupplyPrompt(bool gun)
         {
-            string upgrade = gun ? "炮塔火力" : "防线加固";
+            string upgrade = WorkshopUpgradeName(gun);
             int rank = gun ? progress.gunRank : progress.gateRank;
             int missing = WorkshopCost(rank) - progress.salvage;
             DrawOverlay(new Rect(32, 330, 476, 300), Amber);
@@ -417,90 +512,282 @@ namespace Douyin.Prototype
             workshopSupplyRequest = null;
         }
 
-        private void DrawHud(float safeTop)
+        private static void GetPortraitSafeInsets(Rect viewport, float scale, out float safeTop, out float safeBottom)
         {
-            float height = BattleHudBottom - 18f;
-            GUI.BeginGroup(new Rect(0f, safeTop + 14f, LayoutWidth, height + 3f));
-            DrawPanelSkin(new Rect(18, 0, 504, height), hudPanelSkin, Color.white);
-            GUI.Label(new Rect(36, 7, 225, 37), $"第 {stageIndex + 1} 关  ·  第 {Wave}/{CurrentStage.Waves} 波", labelStyle);
-            int seconds = Mathf.CeilToInt(WaveTimeLeft);
-            GUI.Label(new Rect(273, 8, 129, 35),
-                seconds == 0 ? "清理剩余" : $"本波 {seconds / 60:00}:{seconds % 60:00}", captionStyle);
-            GUI.Label(new Rect(36, 54, 94, 27), $"构筑 {BuildRankCount}", captionStyle);
-            DrawBar(new Rect(138, 64, 359, 11), hudWaveProgress, Mint);
-            GUI.Label(new Rect(36, 87, 198, 28), $"防线  {Mathf.CeilToInt(integrity)}/{Mathf.CeilToInt(MaxIntegrity)}", captionStyle);
-            GUI.Label(new Rect(401, 87, 101, 28), $"击退 {kills}", statusStyle);
-            string controlHint = MortarAvailable
-                ? $"操控 {ControlWeaponName(selectedWeapon)} · 后排自动支援"
-                : "拖动前排直射炮横移";
-            if (selectedWeapon == SniperWeapon)
-            {
-                bool validAim = sniperAiming && TrySniperDirection(out _);
-                string sniperStatus = IsDeploying(SniperWeapon) ? "狙击部署中" :
-                    validAim ? $"狙击蓄力 {Mathf.CeilToInt(Mathf.Clamp01(sniperHeld / SniperChargeTime) * 100f)}%" :
-                    sniperCooldown > 0f ? $"狙击装填 {sniperCooldown:0.0}s" : "狙击就绪";
-                GUI.Label(new Rect(207, 87, 180, 28), sniperStatus, captionStyle);
-                string sniperHint = "按住狙击手瞄准，松手开火 · 拖底座横移";
-                if (sniperAiming)
-                {
-                    sniperHint = !validAim ? "拖向敌人恢复瞄准" :
-                        sniperHeld >= SniperMinHold ? "拖动准星 · 松手开火" : "继续按住蓄力";
-                }
-                controlHint = sniperHint;
-            }
-            GUI.Label(new Rect(36, 137, 462, 31), controlHint, captionStyle);
-            Color health = hudIntegrity < 0.3f ? Color.Lerp(Coral, Amber, 0.22f + 0.22f * Mathf.Sin(Time.unscaledTime * 8f)) : Mint;
-            DrawBar(new Rect(36, 122, 462, 9), hudIntegrity, health);
-            GUI.EndGroup();
-
-            if (state == RunState.Fighting && waveBannerTime > 0f)
-            {
-                float opacity = Mathf.Clamp01(Mathf.Min(waveBannerTime * 4f, (1.35f - waveBannerTime) * 7f));
-                GUI.BeginGroup(new Rect(0f, safeTop + BattleHudBottom + 10f - (1f - opacity) * 9f, LayoutWidth, 56f));
-                Fill(new Rect(106, 0, 328, 48), new Color(0.04f, 0.11f, 0.24f, opacity * 0.91f));
-                Fill(new Rect(106, 46, 328, 2), new Color(1f, 0.72f, 0.30f, opacity));
-                Color previous = GUI.color;
-                GUI.color = new Color(1f, 1f, 1f, opacity);
-                string banner = deployingWeapon >= 0
-                    ? deployingWeapon == PrecisionCannon ? "直射重炮入场" : deployingWeapon == MortarWeapon ? "范围迫击炮入场" : "狙击手入场"
-                    : $"第 {Wave} 波  ·  {WaveFormationName(Wave)}";
-                GUI.Label(new Rect(106, 0, 328, 46), banner, buttonStyle);
-                GUI.color = previous;
-                GUI.EndGroup();
-            }
+            Rect safeArea = Screen.safeArea;
+            safeTop = Mathf.Clamp((Screen.height - safeArea.yMax - viewport.yMin) / scale, 0f, ContentTop);
+            safeBottom = Mathf.Clamp((safeArea.yMin - (Screen.height - viewport.yMax)) / scale, 0f, ContentTop);
         }
 
-        private void DrawPause()
+        private static Rect BattleHudRect(float safeBottom) =>
+            new Rect(18f, LayoutHeight - safeBottom - 6f - BattleHudHeight, LayoutWidth - 36f, BattleHudHeight);
+
+        private void DrawHud(float safeBottom)
         {
-            DrawOverlay(new Rect(27, 320, 486, 437), Mint);
-            GUI.Label(new Rect(55, 350, 430, 65), $"第 {Wave} 波结束", titleStyle);
-            GUI.Label(new Rect(55, 414, 430, 31), $"下一波  ·  {WaveFormationName(Wave + 1)}", labelStyle);
-            if (stageIndex == 0 && (Wave == 1 || Wave == 3))
-                GUI.Label(new Rect(55, 451, 430, 30), Wave == 1 ? "下一波解锁  ·  范围迫击炮" : "下一波解锁  ·  狙击手", captionStyle);
-            else if (pendingStageBuild > 0)
-                GUI.Label(new Rect(55, 451, 430, 30), $"本关构筑  ·  {UpgradeName((Upgrade)(pendingStageBuild - 1))}", captionStyle);
-            DrawControlWeaponPicker(492, Wave + 1);
-            DrawButton(new Rect(55, 604, 430, 60), $"开始第 {Wave + 1} 波", Mint, ContinueNextWave);
-            DrawButton(new Rect(55, 679, 430, 56), "撤回备战 · 本局无奖励", Amber, ReturnToBase, sound: UiSound.Back);
+            Rect area = BattleHudRect(safeBottom);
+            GUI.BeginGroup(area);
+            const float firstRow = 8f;
+            const float secondRow = 40f;
+            Fill(new Rect(0f, 0f, area.width, area.height), WithOpacity(Vibe20.Ink, 0.94f));
+            DrawBar(new Rect(10f, 0f, area.width - 20f, 6f), hudWaveProgress, Vibe20.Cyan);
+            GUI.Label(new Rect(12, firstRow, 193, BattleHudLineHeight), $"第 {stageIndex + 1} 关 · 第 {Wave}/{CurrentStage.Waves} 波", captionStyle);
+            int seconds = Mathf.CeilToInt(WaveTimeLeft);
+            bool forming = state == RunState.Fighting && !FormationReady;
+            bool betweenWaves = state == RunState.BetweenWaves;
+            GUI.Label(new Rect(211, firstRow, 130, BattleHudLineHeight),
+                state == RunState.Paused ? "已暂停" : betweenWaves ? "本波结束" : forming ? "阵地就位中" : seconds == 0 ? "清理剩余" :
+                $"本波 {seconds / 60:00}:{seconds % 60:00}", captionStyle);
+            GUI.Label(new Rect(338, firstRow, 78, BattleHudLineHeight), $"击退 {kills}", compactHudHintStyle);
+            if (state == RunState.Fighting || betweenWaves)
+                DrawButton(new Rect(423, firstRow, 69, 30), "暂停", Steel, PauseBattle);
+            GUI.Label(new Rect(12, secondRow, 163, BattleHudLineHeight), $"防线 {Mathf.CeilToInt(integrity)}/{Mathf.CeilToInt(MaxIntegrity)}", captionStyle);
+            GUI.Label(new Rect(175, secondRow, 88, BattleHudLineHeight), $"构筑 {BuildRankCount}", captionStyle);
+            string controlHint = waveBannerTime > 0f && state == RunState.Fighting
+                ? WaveFormationName(Wave) : $"拖动{ControlWeaponName(selectedWeapon)}横移";
+            if (forming)
+            {
+                controlHint = swapDock >= 0 ? $"{ControlWeaponName(requestedWeapon)}换到前排" :
+                    deployingWeapon >= 0 ? $"{ControlWeaponName(deployingWeapon)}部署中" : "支援武器就位中";
+            }
+            else if (selectedWeapon == SniperWeapon)
+            {
+                bool validAim = sniperAiming && TrySniperDirection(out _);
+                int charge = Mathf.FloorToInt(Mathf.Clamp01(sniperHeld / SniperAimDuration) * 100f);
+                controlHint = sniperAiming
+                    ? !validAim ? "拖向敌人恢复瞄准" : charge == 100 ? "满蓄力 · 松手贯穿" :
+                        sniperHeld >= SniperMinHold ? $"松手开火 · {charge}%" : $"按住蓄力 · {charge}%"
+                    : sniperCooldown > 0f ? dragSniperAim && dragPointer != NoPointer
+                        ? "装填中 · 完成后开始瞄准" : $"{ControlWeaponName(SniperWeapon)}装填 {sniperCooldown:0.0}s"
+                    : "按住拖动瞄准 · 松手开火";
+            }
+            else if (selectedWeapon == MortarWeapon && state == RunState.Fighting)
+            {
+                controlHint = mortarShotPending ? "已锁定落点 · 装填后发射" : dragPointer != NoPointer && dragMortarAim
+                    ? mortarDelay > 0f ? "装填中 · 完成后开始蓄力"
+                        : mortarAimHeld >= MortarChargeTime ? "蓄力完成 · 松手发射" : "蓄力中 · 可拖动选点"
+                    : mortarDelay > 0f ? $"迫击炮装填 {mortarDelay:0.0}s" : "点击快射 · 按住蓄力";
+            }
+            else if (selectedWeapon == PrecisionCannon && state == RunState.Fighting && waveBannerTime <= 0f)
+            {
+                controlHint = CannonPrecisionReady ? "已稳炮 · 对线自动破甲" : "拖动对线 · 自动直射";
+            }
+            if (state == RunState.Fighting && !forming && !sniperAiming && !dragMortarAim && !stageBuildApplied)
+            {
+                if (selectedWeapon == MortarWeapon)
+                {
+                    if (buildDrop == BuildDrop.InSwarm && mortarDelay <= 0f && !dragMortarAim)
+                        controlHint = "点击金色怪 · 夺取构筑";
+                }
+                else if (buildDrop == BuildDrop.InSwarm)
+                    controlHint = "用主控击破金色怪";
+                else if (buildDrop == BuildDrop.Recovered)
+                    controlHint = "已夺取构筑 · 波末选";
+                else if (buildDrop == BuildDrop.Missed)
+                    controlHint = "构筑携带怪已逃脱";
+            }
+            bool loading = selectedWeapon == MortarWeapon && mortarDelay > 0f ||
+                selectedWeapon == SniperWeapon && sniperCooldown > 0f;
+            if (!forming && !sniperAiming && !loading && queuedControlWeapon >= 0)
+                controlHint = $"下一波主控 {ControlWeaponName(queuedControlWeapon)}";
+            if (state == RunState.Fighting && Time.unscaledTime < battleTechniqueUntil)
+                controlHint = battleTechniqueHint;
+            var hintArea = new Rect(266, secondRow, 224, BattleHudLineHeight);
+            GUIContent hint = new GUIContent(controlHint);
+            GUI.Label(hintArea, hint, statusStyle.CalcSize(hint).x <= hintArea.width ? statusStyle : compactHudHintStyle);
+            bool critical = hudIntegrity < 0.3f;
+            Color health = critical
+                ? WithOpacity(Vibe20.Coral, 0.86f + 0.14f * Mathf.Sin(Time.unscaledTime * 8f))
+                : Vibe20.Mint;
+            DrawBar(new Rect(10f, area.height - 6f, area.width - 20f, 6f), hudIntegrity, health);
+            GUI.EndGroup();
+        }
+
+        private void DrawMortarHoldFeedback(Rect viewport, float scale)
+        {
+            if (state != RunState.Fighting || selectedWeapon != MortarWeapon ||
+                dragPointer == NoPointer || !dragMortarAim || mortarMount == null)
+                return;
+
+            Vector3 screen = arenaCamera.WorldToScreenPoint(mortarMount.position + Vector3.up * 1.05f);
+            float x = Mathf.Clamp((screen.x - viewport.x) / scale - 94f, 8f, LayoutWidth - 196f);
+            float y = Mathf.Clamp((Screen.height - screen.y - viewport.y) / scale - 45f, 80f, LayoutHeight - 90f);
+            bool reloading = mortarDelay > 0f;
+            bool charged = !reloading && mortarAimHeld >= MortarChargeTime;
+            float progress = reloading
+                ? 1f - Mathf.Clamp01(mortarDelay / Mathf.Max(mortarReloadDuration, mortarDelay))
+                : Mathf.Clamp01(mortarAimHeld / MortarChargeTime);
+            string label = reloading ? $"装填 {mortarDelay:0.0}s · 保持按住" :
+                charged ? "蓄力完成 · 松手发射" : "正在蓄力";
+            Color accent = reloading ? Vibe20.Cyan : charged ? Vibe20.Mint : Vibe20.Gold;
+            Fill(new Rect(x, y, 188f, 49f), WithOpacity(Vibe20.Ink, 0.94f));
+            Fill(new Rect(x, y, 3f, 49f), accent);
+            GUI.Label(new Rect(x + 10f, y + 5f, 174f, 28f), label, compactHudHintStyle);
+            DrawBar(new Rect(x + 10f, y + 37f, 168f, 6f), progress, accent);
+        }
+
+        private string battleTechniqueHint;
+        private float battleTechniqueUntil;
+
+        private void ShowBattleTechnique(string hint)
+        {
+            battleTechniqueHint = hint;
+            battleTechniqueUntil = Time.unscaledTime + 1.3f;
+        }
+
+        private void DrawWaveTransition()
+        {
+            if (Event.current.type != EventType.Repaint)
+                return;
+
+            float fadeIn = (WaveTransitionDuration - waveTransitionRemaining) / 0.18f;
+            float opacity = Mathf.Clamp01(Mathf.Min(fadeIn, waveTransitionRemaining / 0.24f));
+            string title = $"第 {Wave + 1} 波即将开始";
+            var titleArea = new Rect(30f, LayoutHeight * 0.5f - 28f, LayoutWidth - 60f, 56f);
+            Color previous = GUI.color;
+            GUI.color = WithOpacity(Vibe20.Ink, opacity);
+            GUI.Label(new Rect(titleArea.position + Vector2.one * 2f, titleArea.size), title, waveTransitionStyle);
+            GUI.color = new Color(1f, 1f, 1f, opacity);
+            GUI.Label(titleArea, title, waveTransitionStyle);
+            GUI.color = previous;
+        }
+
+        private void DrawBattlePause()
+        {
+            DrawOverlay(new Rect(30, 234, 480, 498), Mint);
+            GUI.Label(new Rect(55, 252, 430, 61), "战斗暂停", titleStyle);
+            bool hasNextWave = Wave < CurrentStage.Waves;
+            string instruction = hasNextWave ? "选择下一波的主控武器" : "本关最后一波";
+            GUI.Label(new Rect(56, 313, 430, 32), instruction, captionStyle);
+            int nextWeapon = queuedControlWeapon >= 0 ? queuedControlWeapon : requestedWeapon;
+            for (int weapon = PrecisionCannon; weapon <= SniperWeapon; weapon++)
+            {
+                int choice = weapon;
+                bool unlocked = WeaponAvailableAt(weapon, Wave);
+                bool available = CanQueueControlWeapon(weapon);
+                string role = hasNextWave && weapon == nextWeapon ? "下一波主控" :
+                    !unlocked ? (available ? "下波可用" : "未解锁") :
+                    weapon == requestedWeapon ? "本波主控" : $"支援倍率 {SupportDamageScale(weapon):0%}";
+                DrawButton(new Rect(55, 358 + weapon * 83, 430, 66), $"{ControlWeaponName(weapon)}    {role}",
+                    weapon == nextWeapon ? Mint : Steel, () => SelectControlWeapon(choice), available);
+            }
+            DrawButton(new Rect(55, 626, 430, 54), "继续战斗", Mint, ResumeBattle);
+        }
+
+        private void DrawWaveControlChoice()
+        {
+            DrawOverlay(new Rect(30, 234, 480, 430), Mint);
+            GUI.Label(new Rect(55, 252, 430, 61), "选择本波主控", titleStyle);
+            string subtitle = choosingRetryWeapon ? $"防线已修复 · 重打第 {Wave} 波" : "新武器已就位";
+            GUI.Label(new Rect(56, 313, 430, 32), subtitle, captionStyle);
+            int row = 0;
+            for (int weapon = PrecisionCannon; weapon <= SniperWeapon; weapon++)
+            {
+                if (!WeaponAvailableAt(weapon, Wave))
+                    continue;
+
+                int choice = weapon;
+                bool current = weapon == selectedWeapon;
+                string label = current ? $"继续使用{ControlWeaponName(weapon)}" : $"换成{ControlWeaponName(weapon)}";
+                DrawButton(new Rect(55, 356 + row * 83, 430, 66), label,
+                    current ? Steel : Mint, () => SelectWaveControlWeapon(choice), true, null);
+                row++;
+            }
         }
 
         private static string ControlWeaponName(int weapon)
         {
-            return weapon == PrecisionCannon ? "直射炮" : weapon == MortarWeapon ? "迫击炮" : "狙击手";
+            return weapon switch
+            {
+                PrecisionCannon => "赤隼",
+                MortarWeapon => "坠星",
+                SniperWeapon => "夜哨",
+                _ => string.Empty
+            };
         }
 
-        private void DrawControlWeaponPicker(float y, int atWave)
+        private static string WorkshopUpgradeName(bool gun) =>
+            gun ? $"{ControlWeaponName(PrecisionCannon)}火力" : "防线加固";
+
+        private void DrawControlWeaponPicker(float y)
         {
-            GUI.Label(new Rect(50, y, 442, 33), "选择前排操控武器", labelStyle);
-            int choice = WeaponAvailableAt(requestedWeapon, atWave) ? requestedWeapon : PrecisionCannon;
+            bool openingStage = stageIndex == 0;
+            GUI.Label(new Rect(32, y, 202, 40), openingStage ? "首发武器" : "前排主控", labelStyle);
+            GUI.Label(new Rect(246, y, 261, 40), openingStage ? "开战前任选一把" : "其他武器自动支援", statusStyle);
+            int choice = openingStage ? openingWeapon : requestedWeapon;
             for (int i = PrecisionCannon; i <= SniperWeapon; i++)
             {
                 int weapon = i;
-                string name = ControlWeaponName(weapon);
                 bool chosen = choice == weapon;
-                DrawButton(new Rect(50 + i * 149, y + 42, 142, 49),
-                    chosen ? "已选 " + name : name, chosen ? Mint : Amber,
-                    () => requestedWeapon = weapon, WeaponAvailableAt(weapon, atWave));
+                string role = chosen ? openingStage ? "当前首发" : "当前主控" : openingStage ? "可选首发" : "自动支援";
+                Rect card = new Rect(32 + i * 162, y + 49, 152, 218);
+                Color accent = WeaponAccent[weapon];
+                bool held = GUI.enabled && card.Contains(Event.current.mousePosition) && Input.GetMouseButton(0);
+                Rect face = card;
+                if (held)
+                    face.y += 2f;
+                Rect status = new Rect(face.x + 8f, face.y + 8f, face.width - 16f, 35f);
+                if (Event.current.type == EventType.Repaint)
+                {
+                    Fill(new Rect(face.x, face.y + 4f, face.width, face.height), Vibe20.Ink);
+                    Fill(face, chosen ? Vibe20.Navy : Vibe20.Steel);
+                    Fill(new Rect(face.x, face.y, face.width, chosen ? 3f : 1f),
+                        chosen ? accent : (Color)Vibe20.Slate);
+                    Fill(status, chosen ? Vibe20.Ink : Vibe20.Steel);
+                    Fill(new Rect(face.x + 13f, face.y + 130f, face.width - 26f, 1f), Vibe20.Slate);
+                    DrawHomeWeaponArt(face, weapon, chosen, accent);
+                }
+
+                if (GUI.Button(card, GUIContent.none, GUIStyle.none))
+                {
+                    PlayUiSound(UiSound.Click);
+                    SelectControlWeapon(weapon);
+                }
+                GUI.Label(status, role, homeWeaponStatusStyle);
+                GUI.Label(new Rect(face.x, face.y + 132f, face.width, 44f), ControlWeaponName(weapon),
+                    homeWeaponTitleStyle);
+                string specialty = weapon == PrecisionCannon ? "横移截击" :
+                    weapon == MortarWeapon ? "范围清潮" : "蓄力斩首";
+                GUI.Label(new Rect(face.x, face.y + 177f, face.width, 29f), specialty,
+                    homeWeaponCaptionStyle);
+            }
+        }
+
+        private void DrawHomeWeaponArt(Rect card, int weapon, bool chosen, Color accent)
+        {
+            Texture art = PaintedWeaponPreview(weaponShowcaseArt[weapon], weapon);
+            if (art == null)
+                return;
+
+            float pulse = chosen ? Mathf.Sin(Time.unscaledTime * 3.4f) : 0f;
+            var pad = new Rect(card.x + 39f, card.y + 125f, card.width - 78f, 3f);
+            Fill(pad, new Color(accent.r, accent.g, accent.b, chosen ? 0.69f + 0.18f * pulse : 0.23f));
+
+            if (weapon == SniperWeapon && sniperShowcaseDeck != null)
+                GUI.DrawTexture(new Rect(card.x + 43f, card.y + 103f, 66f, 22f),
+                    PaintedWeaponPreview(sniperShowcaseDeck, weapon), ScaleMode.ScaleToFit, true);
+            GUI.DrawTexture(new Rect(card.x + 11f, card.y + 45f + pulse * 2.3f, card.width - 22f, 79f),
+                art, ScaleMode.ScaleToFit, true);
+        }
+
+        private void DrawSupportUnlock()
+        {
+            DrawOverlay(new Rect(30, 260, 480, 416), Mint);
+            GUI.Label(new Rect(55, 281, 430, 61), "选择支援武器", titleStyle);
+            GUI.Label(new Rect(56, 347, 430, 34), "本波解锁一把 · 另一把第 4 波到达", captionStyle);
+            for (int index = 0; index < 2; index++)
+            {
+                int choice = OpeningSupportOption(index);
+                Color accent = WeaponAccent[choice];
+                Rect card = new Rect(55f + index * 222f, 399f, 208f, 230f);
+                DrawButton(card, string.Empty, Mint, () => SelectFirstSupportWeapon(choice), true, null, face =>
+                {
+                    Fill(new Rect(face.x + 12f, face.y + 12f, face.width - 24f, 3f), accent);
+                    DrawHomeWeaponArt(face, choice, false, accent);
+                    GUI.Label(new Rect(face.x, face.y + 139f, face.width, 42f), ControlWeaponName(choice), homeWeaponTitleStyle);
+                    string specialty = choice == PrecisionCannon ? "快速直射 · 连续压制" :
+                        choice == MortarWeapon ? "全场抛射 · 范围清群" : "贯穿弹道 · 一枪清线";
+                    GUI.Label(new Rect(face.x, face.y + 185f, face.width, 33f), specialty, homeWeaponCaptionStyle);
+                });
             }
         }
 
@@ -510,7 +797,14 @@ namespace Douyin.Prototype
             DrawOverlay(new Rect(30, 250, 480, 500), accent);
             GUI.Label(new Rect(55, 298, 430, 66), won ? "防线守住了" : "防线失守", titleStyle);
             GUI.Label(new Rect(55, 371, 430, 42), $"{CurrentStage.Name}   ·   第 {Wave}/{CurrentStage.Waves} 波", labelStyle);
-            GUI.Label(new Rect(55, 427, 430, 40), $"击倒 {kills}     构筑 {BuildRankCount}     零件 +{runReward * (bonusClaimed ? 2 : 1)}", captionStyle);
+            string rewardLabel = won ? (firstClear ? "首通零件" : "重打零件") : "零件";
+            GUI.Label(new Rect(55, 427, 430, 40), $"击倒 {kills}     构筑 {BuildRankCount}     {rewardLabel} +{runReward * (bonusClaimed ? 2 : 1)}", captionStyle);
+            if (won && stageIndex == 0)
+            {
+                string buildStatus = progress.stageBuilds[0] > 0 ? "已保存本关构筑 · 后续关卡生效" :
+                    "本局未夺取构筑 · 可重打本关";
+                GUI.Label(new Rect(55, 467, 430, 28), buildStatus, captionStyle);
+            }
 
             if (won && stageIndex < UnlockedStage)
                 DrawButton(new Rect(55, 496, 430, 67), "进入下一战区", Mint, StartNextStage);
@@ -520,8 +814,12 @@ namespace Douyin.Prototype
             if (won)
                 DrawButton(new Rect(55, 575, 430, 58), bonusClaimed ? "双倍奖励已领" : "观看广告 · 双倍零件",
                     Amber, () => OpenAd(RewardAd.DoubleVictory), !bonusClaimed);
+            else if (CanRetryWave)
+                DrawButton(new Rect(55, 575, 430, 58), $"看广告重打本波 · 耐久 {RetryWaveIntegrityScale:0%}",
+                    Amber, () => OpenAd(RewardAd.RetryWave));
 
-            DrawButton(new Rect(55, won ? 650 : 580, 430, 58), "返回备战", Amber, ReturnToBase, sound: UiSound.Back);
+            DrawButton(new Rect(55, won || CanRetryWave ? 650 : 580, 430, 58),
+                "返回备战", Amber, ReturnToBase, sound: UiSound.Back);
         }
 
         private void DrawDouyinAdStatus()
@@ -555,7 +853,7 @@ namespace Douyin.Prototype
             {
                 float playingTime = adElapsed - AdLoadDuration;
                 float progress = Mathf.Clamp01(playingTime / AdVideoDuration);
-                Color backdrop = new Color32(39, 64, 80, 255);
+                Color backdrop = Vibe20.Steel;
                 Fill(new Rect(28, 120, 484, 586), backdrop);
                 for (int i = 0; i < 6; i++)
                 {
@@ -571,14 +869,16 @@ namespace Douyin.Prototype
 
                 int amount = placement == RewardAd.Supplies ? SupplyReward : runReward;
                 int seconds = Mathf.CeilToInt(Mathf.Max(0f, AdVideoDuration - playingTime));
-                string status = AdFinished ? $"播放完成，关闭可领 {amount} 个零件" : $"剩余 {seconds} 秒 · 完整观看可领 {amount} 个零件";
+                string status = placement == RewardAd.RetryWave
+                    ? AdFinished ? "播放完成，关闭可重打本波" : $"剩余 {seconds} 秒 · 完整观看可重打本波"
+                    : AdFinished ? $"播放完成，关闭可领 {amount} 个零件" : $"剩余 {seconds} 秒 · 完整观看可领 {amount} 个零件";
                 GUI.Label(new Rect(28, 772, 484, 46), status, labelStyle);
             }
 
             if (!confirmAdExit)
                 return;
 
-            Fill(new Rect(0f, 0f, LayoutWidth, ContentHeight), new Color(0f, 0f, 0f, 0.74f));
+            Fill(new Rect(0f, 0f, LayoutWidth, ContentHeight), WithOpacity(Vibe20.Ink, 0.74f));
             DrawOverlay(new Rect(30, 310, 480, 322), Amber);
             GUI.Label(new Rect(55, 330, 430, 66), "提前退出广告？", titleStyle);
             GUI.Label(new Rect(55, 392, 430, 35), "退出后不会获得本次奖励", captionStyle);
@@ -598,23 +898,100 @@ namespace Douyin.Prototype
         private void DrawUpgrades()
         {
             DrawOverlay(new Rect(30, 234, 480, 498), Mint);
-            GUI.Label(new Rect(55, 252, 430, 61), "选择武器构筑", titleStyle);
-            GUI.Label(new Rect(56, 313, 430, 30), "本关选一次，通关后保留", captionStyle);
+            if (selectedUpgradeCard >= 0)
+            {
+                DrawUpgradeRecipient(choices[selectedUpgradeCard]);
+                return;
+            }
 
-            for (int i = 0; i < choices.Length; i++)
+            GUI.Label(new Rect(55, 252, 430, 61), "选择武器构筑", titleStyle);
+            GUI.Label(new Rect(56, 313, 430, 30), "三选一 · 武器强化可指定装配", captionStyle);
+
+            for (int i = 0; i < Mathf.Min(choices.Length, eligibleUpgrades.Count); i++)
             {
                 Rect card = new Rect(55, 365 + i * 108, 430, 93);
                 Upgrade upgrade = choices[i];
                 bool focused = card.Contains(Event.current.mousePosition);
-                DrawPanelSkin(card, focused ? actionPanelSkin : listPanelSkin, Color.white);
+                UpgradeKind kind = GetUpgradeKind(upgrade);
+                Color panel = kind == UpgradeKind.Mechanic ? Vibe20.Plum : kind == UpgradeKind.Repair ? Vibe20.Forest : Vibe20.Navy;
+                Color accent = kind == UpgradeKind.Mechanic ? Vibe20.Coral : kind == UpgradeKind.Repair ? Vibe20.Mint : Vibe20.Cyan;
+                Fill(new Rect(card.x + 2f, card.y + 4f, card.width, card.height), Vibe20.Ink);
+                Fill(card, focused ? Color.Lerp(panel, Vibe20.Ivory, 0.12f) : panel);
+                Fill(new Rect(card.x + 5f, card.y + 12f, 3f, card.height - 24f), accent);
+                Fill(new Rect(card.xMax - 108f, card.y + 12f, 96f, 30f), Vibe20.Ink);
                 DrawUpgradeIcon(new Rect(card.x + 27, card.y + 17, 54, 58), upgrade);
-                GUI.Label(new Rect(card.x + 98, card.y + 8, 310, 38), $"{i + 1}   {UpgradeName(upgrade)}", labelStyle);
+                GUI.Label(new Rect(card.x + 98, card.y + 8, 215, 38), $"{i + 1}   {UpgradeName(upgrade)}", labelStyle);
+                GUI.Label(new Rect(card.xMax - 102f, card.y + 12f, 84f, 30f), UpgradeKindName(kind), compactHudHintStyle);
                 GUI.Label(new Rect(card.x + 98, card.y + 49, 308, 28), UpgradeDescription(upgrade), captionStyle);
                 if (GUI.Button(card, GUIContent.none, GUIStyle.none))
                 {
                     PickUpgrade(i);
                     break;
                 }
+            }
+        }
+
+        private static string UpgradeKindName(UpgradeKind kind) => kind switch
+        {
+            UpgradeKind.Mechanic => "机制改造",
+            UpgradeKind.Repair => "应急修复",
+            _ => "数值强化"
+        };
+
+        private void DrawUpgradeRecipient(Upgrade upgrade)
+        {
+            GUI.Label(new Rect(55, 252, 430, 61), "装配" + UpgradeName(upgrade), titleStyle);
+            GUI.Label(new Rect(56, 313, 430, 30),
+                $"{UpgradeKindName(GetUpgradeKind(upgrade))} · 支援位也生效", captionStyle);
+            int owner = UpgradeWeapon(upgrade);
+            for (int weapon = PrecisionCannon; weapon <= SniperWeapon; weapon++)
+            {
+                int recipient = weapon;
+                bool allowed = CanAssignUpgrade(upgrade, weapon);
+                string detail = !WeaponAvailableAt(weapon, Wave) ? "未解锁" :
+                    !allowed ? (owner >= 0 && owner != weapon ? "不兼容" : "已满级") :
+                    weapon == selectedWeapon ? "当前主控" : "自动支援";
+                var row = new Rect(55, 358 + weapon * 83, 430, 66);
+                DrawButton(row, $"{ControlWeaponName(weapon)}    {detail}", Mint,
+                    () => AssignUpgrade(recipient), allowed, null);
+            }
+            DrawButton(new Rect(55, 626, 430, 54), "返回强化列表", Steel, () => selectedUpgradeCard = -1);
+        }
+
+        private static int UpgradeUnlockStage(Upgrade upgrade)
+        {
+            if (upgrade <= Upgrade.Mortar)
+                return 1;
+            if (upgrade <= Upgrade.ArmorBreaker)
+                return 4;
+            return upgrade <= Upgrade.MortarRim ? 7 : 10;
+        }
+
+        private static int UpgradeWeapon(Upgrade upgrade)
+        {
+            if (upgrade == Upgrade.Power || upgrade == Upgrade.Rate || upgrade == Upgrade.Chill ||
+                upgrade == Upgrade.Mortar || upgrade == Upgrade.Twin)
+                return -1;
+            if (upgrade >= Upgrade.SniperFocus)
+                return SniperWeapon;
+            if (upgrade == Upgrade.Blast ||
+                (upgrade >= Upgrade.MortarCycle && upgrade <= Upgrade.MortarRim))
+                return MortarWeapon;
+            return PrecisionCannon;
+        }
+
+        private static int UpgradeRankLimit(Upgrade upgrade)
+        {
+            switch (upgrade)
+            {
+                case Upgrade.ArmorBreaker: return 4;
+                case Upgrade.Twin: return 4;
+                case Upgrade.MuzzleVelocity:
+                case Upgrade.MortarChill:
+                case Upgrade.SniperFocus:
+                case Upgrade.SniperReload:
+                case Upgrade.SniperStagger: return 5;
+                default: return upgrade > Upgrade.Mortar ? 6 : int.MaxValue;
             }
         }
 
@@ -625,51 +1002,77 @@ namespace Douyin.Prototype
                 case Upgrade.Power: return "重型弹";
                 case Upgrade.Rate: return "加速供弹";
                 case Upgrade.Twin: return "双列射击";
-                case Upgrade.Blast: return "迫击炮爆裂";
+                case Upgrade.Blast: return "落点震爆";
                 case Upgrade.Chill: return "低温弹";
-                default: return "紧急修复";
+                case Upgrade.Mortar: return "增强药包";
+                case Upgrade.MuzzleVelocity: return "高速导轨";
+                case Upgrade.Shockwave: return "冲击扩散";
+                case Upgrade.BlastPressure: return "余震增压";
+                case Upgrade.ArmorBreaker: return "破甲弹芯";
+                case Upgrade.MortarCycle: return "连发装填";
+                case Upgrade.MortarCenter: return "集中爆点";
+                case Upgrade.MortarChill: return "寒霜爆圈";
+                case Upgrade.MortarRim: return "外圈破片";
+                case Upgrade.SniperFocus: return "快速聚焦";
+                case Upgrade.SniperHunter: return "巨兽猎手";
+                case Upgrade.SniperFinish: return "压线终结";
+                case Upgrade.SniperReload: return "滑轨装填";
+                case Upgrade.SniperStagger: return "遏制射击";
+                case Upgrade.RepairGate: return "修复防线";
+                default: return string.Empty;
             }
         }
 
         private string UpgradeDescription(Upgrade upgrade)
         {
-            bool unlocked = upgradeRanks[(int)upgrade] > 0;
             switch (upgrade)
             {
-                case Upgrade.Power: return "单点重炮每发增加 7 点伤害";
-                case Upgrade.Rate: return "增加 24% 基础射速";
-                case Upgrade.Twin: return unlocked ? "提高第二枚直射弹伤害" : "同时发射两枚平行直射弹";
-                case Upgrade.Blast: return unlocked ? "提高迫击炮爆炸范围与伤害" : "提高迫击炮爆炸范围与伤害";
-                case Upgrade.Chill: return unlocked ? "延长敌人的减速时间" : "命中的敌人短暂减速";
-                default: return "迫击炮每发增加 5 点伤害";
+                case Upgrade.Power: return "提高所选武器每发的基础伤害";
+                case Upgrade.Rate: return "供弹加快 · 坠星 12%，其余 24%";
+                case Upgrade.Twin: return "追加副弹 · 基础伤害 52% 起";
+                case Upgrade.Blast: return "迫击炮爆炸半径 +0.12，伤害 +2";
+                case Upgrade.Chill: return "命中减速 52% · 首级 1.35 秒";
+                case Upgrade.Mortar: return "所选武器每发基础伤害 +5";
+                case Upgrade.MuzzleVelocity: return "直射弹每级增加 16% 基础弹速";
+                case Upgrade.Shockwave: return "直射命中余波半径 +0.08";
+                case Upgrade.BlastPressure: return "直射余波伤害每级增加 18%";
+                case Upgrade.ArmorBreaker: return "直射弹对带甲壳的变种更有效";
+                case Upgrade.MortarCycle: return $"缩短{ControlWeaponName(MortarWeapon)}发射间隔，上限 6 级";
+                case Upgrade.MortarCenter: return "强化落点中心的伤害，上限 6 级";
+                case Upgrade.MortarChill: return $"{ControlWeaponName(MortarWeapon)}爆炸附带减速，上限 5 级";
+                case Upgrade.MortarRim: return "提高爆炸外圈伤害，上限 6 级";
+                case Upgrade.SniperFocus: return "瞄准范围收束更快，上限 5 级";
+                case Upgrade.SniperHunter: return "狙击大型目标增伤，上限 6 级";
+                case Upgrade.SniperFinish: return "对血量低于 30% 的敌人增伤";
+                case Upgrade.SniperReload: return $"{ControlWeaponName(SniperWeapon)}换弹更快，上限 5 级";
+                case Upgrade.SniperStagger: return $"{ControlWeaponName(SniperWeapon)}命中短暂减速，上限 5 级";
+                case Upgrade.RepairGate: return "立即回满防线耐久";
+                default: return string.Empty;
             }
         }
 
         private void DrawButton(Rect area, string text, Color color, System.Action action, bool available = true,
-            UiSound sound = UiSound.Click)
+            UiSound? sound = UiSound.Click, System.Action<Rect> drawContent = null)
         {
-            Color tint = !available ? new Color(0.55f, 0.62f, 0.66f) :
-                color == Mint ? Color.white : new Color(1f, 0.83f, 0.63f);
-            if (available && !area.Contains(Event.current.mousePosition))
-                tint *= new Color(0.89f, 0.93f, 0.95f, 1f);
-            PanelSkin skin = available && color == Mint ? actionPanelSkin : listPanelSkin;
+            PanelSkin skin = !available ? PanelSkin.Disabled : color == Mint ? actionPanelSkin : PanelSkin.Secondary;
             bool held = available && GUI.enabled && area.Contains(Event.current.mousePosition) && Input.GetMouseButton(0);
             Rect face = area;
             if (held)
             {
                 face.y += 2f;
-                tint *= 0.77f;
             }
-            DrawPanelSkin(face, skin, tint);
+            DrawPanelSkin(face, skin);
 
             bool wasEnabled = GUI.enabled;
             GUI.enabled = wasEnabled && available;
-            if (GUI.Button(area, text, buttonStyle))
+            if (GUI.Button(area, drawContent == null ? text : string.Empty, buttonStyle))
             {
-                PlayUiSound(sound);
+                if (sound.HasValue)
+                    PlayUiSound(sound.Value);
                 action();
             }
             GUI.enabled = wasEnabled;
+            drawContent?.Invoke(face);
         }
 
         private static void BeginCenteredContent()
@@ -679,18 +1082,18 @@ namespace Douyin.Prototype
 
         private static void DrawFullShade()
         {
-            Fill(new Rect(0f, 0f, LayoutWidth, LayoutHeight), new Color(0f, 0f, 0f, 0.74f));
+            Fill(new Rect(0f, 0f, LayoutWidth, LayoutHeight), WithOpacity(Vibe20.Ink, 0.74f));
         }
 
         private void DrawOverlay(Rect panel, Color accent)
         {
-            DrawPanelSkin(panel, overlayPanelSkin, Color.white);
+            DrawPanelSkin(panel, overlayPanelSkin);
             Fill(new Rect(panel.x + 55, panel.y + 16, panel.width - 110, 2), accent);
         }
 
         private void DrawBar(Rect area, float fraction, Color fill)
         {
-            Fill(area, new Color32(15, 28, 57, 255));
+            Fill(area, Vibe20.Steel);
             float width = (area.width - 4f) * Mathf.Clamp01(fraction);
             if (width > 0f)
                 Fill(new Rect(area.x + 2f, area.y + 2f, width, area.height - 4f), fill);

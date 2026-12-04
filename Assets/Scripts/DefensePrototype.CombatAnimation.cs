@@ -7,11 +7,6 @@ namespace Douyin.Prototype
         private const float CombatAnimationFps = 12f;
 
         [Header("Combat Animation")]
-        [SerializeField] private Sprite[] scoutFrames;
-        [SerializeField] private Sprite[] runnerFrames;
-        [SerializeField] private Sprite[] heavyFrames;
-        [SerializeField] private Sprite[] heavyImpactFrames;
-        [SerializeField] private Sprite[] bossFrames;
         [SerializeField] private Sprite[] turretBaseFrames;
         [SerializeField] private Sprite[] muzzleFrames;
         [SerializeField] private SpriteRenderer turretBaseView;
@@ -20,6 +15,12 @@ namespace Douyin.Prototype
         private SpriteRenderer muzzleView;
         private Vector3 cannonRestPosition;
         private float cannonShotAge;
+        private Vector2 cannonFacing = Vector2.up;
+        private const float MaxCannonBarrelYaw = 55f;
+        private const float CannonBarrelPivot = 0.71f;
+        private static readonly int CannonBarrelPose = Shader.PropertyToID("_CannonBarrelPose");
+        private MaterialPropertyBlock cannonPaintProperties;
+        private float cannonBarrelYaw;
         private Sprite[] emplacementSmoke;
         private Sprite[] casingFrames;
         private AudioClip casingTick;
@@ -57,6 +58,7 @@ namespace Douyin.Prototype
         private void ResetBattleAnimation()
         {
             cannonShotAge = float.PositiveInfinity;
+            cannonFacing = Vector2.up;
             nextCasingTick = 0f;
             UpdateTurretAnimation(0f);
         }
@@ -65,7 +67,8 @@ namespace Douyin.Prototype
         {
             Vector2 forward = aim.normalized;
             Vector2 right = new Vector2(forward.y, -forward.x);
-            PlayBattleEffect(emplacementSmoke, ShotOrigin + forward * (1.13f * HeavyCannonArtScale), 0.91f, 16f,
+            Vector2 muzzle = heavyTravelArt != null ? CannonVisualMuzzle() : ShotOrigin + forward * (1.13f * HeavyCannonArtScale);
+            PlayBattleEffect(emplacementSmoke, muzzle, 0.91f, 16f,
                 forward * 0.43f);
             PlayBattleEffect(casingFrames, ShotOrigin + right * (0.28f * HeavyCannonArtScale), 0.22f, 1f,
                 right * 2.4f - forward * 0.35f, true);
@@ -73,60 +76,31 @@ namespace Douyin.Prototype
 
         private void UpdateEnemyAnimation(Enemy enemy, float delta)
         {
-            enemy.ArtAge += enemy.Type == EnemyType.EmberRunner && enemy.SlowTime > 0f ? delta * 0.48f : delta;
-            enemy.ImpactAge += delta;
-            if (enemy.Type == EnemyType.Critter)
+            bool slowStride = enemy.Type == EnemyType.EmberRunner || enemy.Type == EnemyType.BuildCarrier ||
+                enemy.Type == EnemyType.Moonwing || enemy.Type == EnemyType.Stonekin || enemy.Type <= EnemyType.Heavy;
+            float poseDelta = Mathf.Max(0f, delta - enemy.PoseHold);
+            enemy.PoseHold = Mathf.Max(0f, enemy.PoseHold - delta);
+            enemy.ArtAge += slowStride && enemy.SlowTime > 0f ? poseDelta * 0.48f : poseDelta;
+            if (enemy.HordeRenderer != null && enemy.HordeRenderer.enabled)
             {
-                UpdateCritterAnimation(enemy, delta);
+                UpdateHordeMotion(enemy, delta, poseDelta);
                 return;
             }
-            if (enemy.Type == EnemyType.Colossus)
+            if (enemy.HordeFrames != null)
             {
-                UpdateColossusAnimation(enemy, delta);
+                UpdateHordeSprite(enemy, delta);
                 return;
             }
-
-            if (enemy.Type == EnemyType.EmberRunner)
-            {
-                UpdateEmberAnimation(enemy);
-                return;
-            }
-
-            if (enemy.Type == EnemyType.BoneOgre)
-            {
-                UpdateOgreAnimation(enemy, delta);
-                return;
-            }
-
-            enemy.Body.flipX = false;
-            Sprite[] frames;
             switch (enemy.Type)
             {
-                case EnemyType.Runner: frames = runnerFrames; break;
-                case EnemyType.Heavy: frames = heavyFrames; break;
-                case EnemyType.Boss: frames = bossFrames; break;
-                default: frames = scoutFrames; break;
+                case EnemyType.BuildCarrier: UpdateBuildCarrierAnimation(enemy, delta); break;
+                case EnemyType.Critter: UpdateCritterAnimation(enemy, delta); break;
+                case EnemyType.Colossus: UpdateColossusAnimation(enemy, delta); break;
+                case EnemyType.EmberRunner: UpdateEmberAnimation(enemy); break;
+                case EnemyType.BoneOgre:
+                case EnemyType.Boss: UpdateOgreAnimation(enemy, delta); break;
+                default: UpdateBeastStride(enemy, delta); break;
             }
-
-            if (enemy.Type == EnemyType.Heavy && heavyImpactFrames != null &&
-                enemy.ImpactAge < heavyImpactFrames.Length / CombatAnimationFps)
-            {
-                enemy.Body.sprite = heavyImpactFrames[Mathf.FloorToInt(enemy.ImpactAge * CombatAnimationFps)];
-                return;
-            }
-
-            if (frames == null || frames.Length == 0)
-                return;
-
-            enemy.Body.flipY = false;
-            enemy.Body.sprite = LoopFrame(frames, enemy.ArtAge);
-        }
-
-        private void MarkImpact(Enemy enemy)
-        {
-            if (enemy.Type == EnemyType.Heavy && heavyImpactFrames != null && heavyImpactFrames.Length > 0 &&
-                enemy.ImpactAge >= heavyImpactFrames.Length / CombatAnimationFps)
-                enemy.ImpactAge = 0f;
         }
 
         private void UpdateTurretAnimation(float delta)
@@ -135,21 +109,72 @@ namespace Douyin.Prototype
             if (turretBaseView != null && turretBaseFrames != null && turretBaseFrames.Length > 0)
                 turretBaseView.sprite = LoopFrame(turretBaseFrames, elapsed);
 
-            float recoil = Mathf.Clamp01(1f - cannonShotAge / 0.20f) * 0.13f;
+            float recovery = Mathf.Clamp01(1f - cannonShotAge / 0.16f);
+            float recoil = recovery * recovery * 0.23f;
+            Quaternion facing = CannonShotRotation(cannonFacing);
+            barrel.transform.localRotation = facing;
             if (cannonView != null)
                 cannonView.transform.localPosition = cannonRestPosition + Vector3.down * recoil;
             if (heavyTravelArt != null)
-                heavyTravelArt.transform.localPosition = Vector3.up * ((0.20f - recoil * 0.43f) * HeavyCannonArtScale);
+            {
+                heavyTravelArt.transform.localRotation = Quaternion.identity;
+                heavyTravelArt.transform.localPosition = Vector3.up * (0.20f * HeavyCannonArtScale +
+                    HoverBodyOffset(PrecisionCannon)) - (Vector3)cannonFacing * (recoil * 0.43f * HeavyCannonArtScale);
+                float aim = Mathf.Atan2(cannonFacing.x, cannonFacing.y) * Mathf.Rad2Deg;
+                float yaw = vehicleMaterials != null ? Mathf.Clamp(aim, -MaxCannonBarrelYaw, MaxCannonBarrelYaw) : 0f;
+                if (!UpdateCannonAimFrame(aim) && (yaw != cannonBarrelYaw || cannonPaintProperties == null))
+                {
+                    cannonBarrelYaw = yaw;
+                    cannonPaintProperties ??= new MaterialPropertyBlock();
+                    Vector3 dimensions = Vector3.Scale(heavyTravelArt.sprite.bounds.size, heavyTravelArt.transform.localScale);
+                    float radians = yaw * Mathf.Deg2Rad;
+                    heavyTravelArt.GetPropertyBlock(cannonPaintProperties);
+                    cannonPaintProperties.SetVector(CannonBarrelPose,
+                        new Vector4(Mathf.Sin(radians), Mathf.Cos(radians), dimensions.x / dimensions.y, CannonBarrelPivot));
+                    heavyTravelArt.SetPropertyBlock(cannonPaintProperties);
+                }
+                heavyTravelArt.transform.localPosition += CannonDockAlignment();
+            }
 
             if (muzzleView == null)
                 return;
 
-            muzzleView.enabled = cannonShotAge < muzzleFrames.Length / 24f;
+            const float flashDuration = 0.14f;
+            muzzleView.enabled = cannonShotAge < flashDuration;
             if (!muzzleView.enabled)
                 return;
 
             muzzleView.transform.localPosition = Vector3.up * ((0.47f - recoil) * HeavyCannonArtScale);
-            muzzleView.sprite = muzzleFrames[Mathf.FloorToInt(cannonShotAge * 24f)];
+            if (heavyTravelArt != null)
+            {
+                muzzleView.transform.position = transform.TransformPoint(CannonVisualMuzzle());
+                muzzleView.transform.localRotation = Quaternion.Euler(0f, 0f, -cannonBarrelYaw) * Quaternion.Inverse(facing);
+            }
+            int flashFrame = Mathf.Min(muzzleFrames.Length - 1,
+                Mathf.FloorToInt(cannonShotAge * muzzleFrames.Length / flashDuration));
+            muzzleView.sprite = muzzleFrames[flashFrame];
+        }
+
+        private Vector2 CannonVisualMuzzle()
+        {
+            if (cannonAimFrames == null || cannonAimFrames.Length != CannonMuzzleUv.Length)
+                return RotatedBarrelMuzzle(heavyTravelArt, CannonBarrelPivot, cannonBarrelYaw);
+            Bounds bounds = heavyTravelArt.sprite.bounds;
+            Vector2 uv = CannonMuzzleUv[cannonAimIndex];
+            Vector3 tip = new Vector3(Mathf.Lerp(bounds.min.x, bounds.max.x, uv.x),
+                Mathf.Lerp(bounds.min.y, bounds.max.y, uv.y), 0f);
+            return transform.InverseTransformPoint(heavyTravelArt.transform.TransformPoint(tip));
+        }
+
+        private Vector2 RotatedBarrelMuzzle(SpriteRenderer art, float pivot, float yaw)
+        {
+            Bounds bounds = art.sprite.bounds;
+            Transform hull = art.transform;
+            float pivotY = Mathf.Lerp(bounds.min.y, bounds.max.y, pivot);
+            Vector3 worldPivot = hull.TransformPoint(new Vector3(bounds.center.x, pivotY, 0f));
+            Vector3 barrel = hull.TransformVector(Vector3.up * (bounds.max.y - pivotY));
+            Vector3 tip = worldPivot + Quaternion.AngleAxis(-yaw, hull.forward) * barrel;
+            return transform.InverseTransformPoint(tip);
         }
 
         private static Sprite LoopFrame(Sprite[] frames, float age)

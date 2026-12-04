@@ -7,13 +7,14 @@ namespace Douyin.Prototype
         private const float SupportLiftHeight = 0.24f;
         private const float SupportLiftTime = 0.42f;
         private const float SupportArrivalTime = 0.76f;
-        private const float SupportRollDistance = 1.40f;
+        private const float SupportArrivalDistance = 1.40f;
         private const float SupportPlatformSpriteHeight = 0.95f;
         private const float SwapLateralTime = 0.40f;
-        private const float SwapDepthTime = 0.53f;
+        private const float SwapDepthTime = 0.67f;
 
         private readonly SpriteRenderer[] supportPlatforms = new SpriteRenderer[2];
         private readonly SpriteRenderer[] supportShadows = new SpriteRenderer[2];
+        private readonly SpriteRenderer[] supportSockets = new SpriteRenderer[2];
         private readonly float[] supportLift = new float[2];
         private readonly float[] supportArrival = { -1f, -1f };
         private readonly float[] supportLockFlash = new float[2];
@@ -23,6 +24,21 @@ namespace Douyin.Prototype
         private int pendingUnlockedWeapon = -1;
         private float swapDriveTime = -1f;
         private float swapStartX;
+
+        private bool FormationReady
+        {
+            get
+            {
+                if (swapDock >= 0 || deployingWeapon >= 0)
+                    return false;
+
+                for (int slot = 0; slot < supportWeapons.Length; slot++)
+                    if (WeaponAvailableAt(supportWeapons[slot], Wave) && supportLift[slot] < 1f)
+                        return false;
+
+                return true;
+            }
+        }
 
         private static float SupportDockX(int slot) => slot == 0 ? -SupportX : SupportX;
 
@@ -52,8 +68,19 @@ namespace Douyin.Prototype
         private void BeginSupportArrival(int slot)
         {
             supportArrival[slot] = 0f;
-            PlaceWeaponAt(supportWeapons[slot], SupportDockX(slot), SupportY - SupportRollDistance);
+            PlaceWeaponAt(supportWeapons[slot], SupportDockX(slot), SupportY - SupportArrivalDistance);
         }
+
+        private float CannonSupportFireRate => selectedWeapon == SniperWeapon ? 0.60f : 0.80f;
+
+        private float SupportDamageScale(int weapon) => weapon switch
+        {
+            PrecisionCannon => selectedWeapon == SniperWeapon ? 0.25f : 0.45f,
+            MortarWeapon => selectedWeapon == SniperWeapon ? 0.16f : 0.20f,
+            _ => selectedWeapon == PrecisionCannon ? 0.25f : 0.40f
+        };
+
+        private float WeaponDamageScale(int weapon) => weapon == selectedWeapon ? 1f : SupportDamageScale(weapon);
 
         private bool SupportCanFire(int weapon)
         {
@@ -81,6 +108,11 @@ namespace Douyin.Prototype
             SetSpriteOpacity(supportShadows[slot], lift * 0.39f);
             if (supportLiftMaterial != null)
             {
+                SpriteRenderer socket = supportSockets[slot];
+                socket.enabled = lift < 0.42f;
+                socket.GetPropertyBlock(supportLiftProperties);
+                supportLiftProperties.SetFloat("_Lift", lift);
+                socket.SetPropertyBlock(supportLiftProperties);
                 view.GetPropertyBlock(supportLiftProperties);
                 supportLiftProperties.SetFloat("_Lift", lift);
                 supportLiftProperties.SetFloat("_LockFlash", supportLockFlash[slot]);
@@ -105,11 +137,11 @@ namespace Douyin.Prototype
                 if (supportArrival[slot] >= 0f)
                 {
                     if (supportArrival[slot] == 0f)
-                        PlayBattleSound(carriageRollClip, ref nextTravelSound, 0.12f, 0.28f);
+                        PlayBattleSound(hoverTravelClip, ref nextTravelSound, 0.12f, 0.28f);
                     float elapsed = supportArrival[slot] + delta;
                     supportArrival[slot] = elapsed < SupportArrivalTime ? elapsed : -1f;
-                    float travel = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(elapsed / SupportArrivalTime));
-                    PlaceWeaponAt(weapon, SupportDockX(slot), SupportY - SupportRollDistance * (1f - travel));
+                    float travel = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(elapsed / (SupportArrivalTime * DockApproachFraction)));
+                    PlaceWeaponAt(weapon, SupportDockX(slot), SupportY - SupportArrivalDistance * (1f - travel));
                     continue;
                 }
 
@@ -170,19 +202,20 @@ namespace Douyin.Prototype
                 ApplyRequestedWeapon();
                 PlaceWeaponAt(selectedWeapon, dockX, SupportY);
                 PlaceWeaponAt(supportWeapons[slot], swapStartX, DefaultShotOrigin.y);
-                ResetSideTracks();
+                ResetHoverFields();
                 swapDriveTime = 0f;
-                PlayBattleSound(carriageRollClip, ref nextTravelSound, 0.10f, 0.32f);
+                PlayBattleSound(hoverTravelClip, ref nextTravelSound, 0.10f, 0.32f);
                 return true;
             }
 
             swapDriveTime += delta;
             float lateral = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(swapDriveTime / SwapLateralTime));
-            float depth = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01((swapDriveTime - SwapLateralTime) / SwapDepthTime));
+            float depthAge = swapDriveTime - SwapLateralTime;
+            float depth = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(depthAge / SwapDepthTime));
             PlaceWeaponAt(selectedWeapon, Mathf.Lerp(dockX, 0f, lateral), Mathf.Lerp(SupportY, DefaultShotOrigin.y, depth));
             PlaceWeaponAt(supportWeapons[slot], Mathf.Lerp(swapStartX, dockX, lateral), Mathf.Lerp(DefaultShotOrigin.y, SupportY, depth));
             UpdateWeaponMarker();
-            if (depth < 1f)
+            if (depthAge < SwapDepthTime)
                 return true;
 
             swapDock = -1;
@@ -195,24 +228,5 @@ namespace Douyin.Prototype
             return true;
         }
 
-        private bool TrySupportTrackProgress(int weapon, out float progress)
-        {
-            if (swapDock >= 0 && swapDriveTime >= SwapLateralTime &&
-                (weapon == selectedWeapon || weapon == supportWeapons[swapDock]))
-            {
-                progress = Mathf.Clamp01((swapDriveTime - SwapLateralTime) / SwapDepthTime);
-                return true;
-            }
-
-            int slot = System.Array.IndexOf(supportWeapons, weapon);
-            if (slot >= 0 && supportArrival[slot] >= 0f)
-            {
-                progress = Mathf.Clamp01(supportArrival[slot] / SupportArrivalTime);
-                return true;
-            }
-
-            progress = 1f;
-            return false;
-        }
     }
 }

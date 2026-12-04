@@ -3,8 +3,11 @@ Shader "Hidden/Douyin/Vehicle Paint Preview"
     Properties
     {
         _MainTex ("Texture", 2D) = "white" {}
+        _Shadow ("Armor Shadow", Color) = (1,1,1,1)
         _Armor ("Armor", Color) = (1,1,1,1)
+        _Highlight ("Armor Highlight", Color) = (1,1,1,1)
         _Frame ("Frame", Color) = (1,1,1,1)
+        _Costume ("Preserve skin and hair", Float) = 0
     }
     SubShader
     {

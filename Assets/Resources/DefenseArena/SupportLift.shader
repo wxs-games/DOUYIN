@@ -54,7 +54,7 @@ Shader "Douyin/Support Lift"
             fixed4 LiftSprite(v2f input) : SV_Target
             {
                 if (_GroundSocket > 0.5)
-                    return GroundSocket(input.texcoord);
+                    return GroundSocket(input.texcoord) * (1 - smoothstep(0.06, 0.42, _Lift));
 
                 fixed4 source = tex2D(_LiftTex, input.texcoord) * input.color;
                 source.a *= smoothstep(0.025, 0.24, _Lift);

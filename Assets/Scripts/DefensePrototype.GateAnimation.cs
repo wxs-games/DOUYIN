@@ -22,13 +22,22 @@ namespace Douyin.Prototype
         private Sprite[] wallBreachFrames;
         private SpriteRenderer wallBreachView;
         private AudioClip wallHitClip;
+        private AudioClip gateRepairClip;
         private float nextWallHitSound;
         private float wallHitCooldown;
+        private const float WallRecoilDuration = 0.22f;
+        private Vector3 intactWallPosition;
+        private Vector3 intactWallScale;
+        private float wallRecoilTime;
+        private float wallRecoilStrength;
 
         private void PrepareGateAnimation()
         {
+            gateRepairClip = Resources.Load<AudioClip>("DefenseAudio/GateRepair");
             if (blastWallFace != null)
             {
+                intactWallPosition = blastWallFace.transform.localPosition;
+                intactWallScale = blastWallFace.transform.localScale;
                 wallHitSparks = Resources.LoadAll<Sprite>("DefenseArena/WallHitSparks");
                 wallBreachFrames = Resources.LoadAll<Sprite>("DefenseArena/WallBreach");
                 System.Array.Sort(wallHitSparks, (left, right) => string.CompareOrdinal(left.name, right.name));
@@ -61,6 +70,14 @@ namespace Douyin.Prototype
             }
         }
 
+        private void RepairGateToFull()
+        {
+            integrity = MaxIntegrity;
+            ResetGateAnimation();
+            if (battleAudio != null && gateRepairClip != null)
+                battleAudio.PlayOneShot(gateRepairClip, 0.60f);
+        }
+
         private void ResetGateAnimation()
         {
             hitGatePanel = -1;
@@ -71,7 +88,11 @@ namespace Douyin.Prototype
             if (wallBreachView != null)
                 wallBreachView.enabled = false;
             if (blastWallFace != null)
+            {
                 blastWallFace.enabled = true;
+                wallRecoilTime = 0f;
+                ApplyWallRecoil();
+            }
             if (intactGateSprites == null)
                 return;
 
@@ -79,14 +100,14 @@ namespace Douyin.Prototype
                 RestoreGatePanel(i);
         }
 
-        private void NotifyGateContact(float contactX)
+        private void NotifyGateContact(float contactX, bool metallic = false)
         {
             if (wallHitSparks != null && wallHitSparks.Length > 0)
             {
                 if (wallHitCooldown <= 0f)
                 {
                     PlayBattleEffect(wallHitSparks, new Vector2(contactX, GateY + 0.55f), 1.45f, 30f);
-                    PlayBattleSound(wallHitClip, ref nextWallHitSound, 0.65f, 0.26f);
+                    PlayBattleSound(wallHitClip, ref nextWallHitSound, 0.65f, metallic ? 0.30f : 0.21f);
                     wallHitCooldown = 0.65f;
                 }
                 return;
@@ -114,6 +135,12 @@ namespace Douyin.Prototype
         private void AdvanceGateHit(float delta)
         {
             wallHitCooldown = Mathf.Max(0f, wallHitCooldown - delta);
+            if (wallRecoilTime > 0f)
+            {
+                wallRecoilTime = Mathf.Max(0f, wallRecoilTime - delta);
+                ApplyWallRecoil();
+            }
+
             if (hitGatePanel < 0)
                 return;
 
@@ -127,6 +154,59 @@ namespace Douyin.Prototype
             }
 
             ShowGateFrame(hitGatePanel, gateHitFrames[frame]);
+        }
+
+        private void PlayHeavyGateImpact(float contactX, bool ogre)
+        {
+            float strength = ogre ? 1f : 1.22f;
+            Vector2 contact = new Vector2(contactX, EnemyGateLine);
+            if (blastWallFace != null)
+            {
+                wallRecoilStrength = strength;
+                wallRecoilTime = WallRecoilDuration;
+                ApplyWallRecoil();
+                contact.y = transform.InverseTransformPoint(blastWallFace.bounds.max).y;
+                PlayBattleSound(wallHitClip, ref nextWallHitSound, 0.16f, 0.38f);
+            }
+            else
+                NotifyGateContact(contactX);
+
+            PlayWallImpactDebris(contact, strength);
+            KickWallImpactCamera(contactX, strength);
+        }
+
+        private void PlayStonekinWallContact(Enemy enemy, float clawX = 0.15f)
+        {
+            Vector2 point = new Vector2(enemy.Position.x + enemy.Body.transform.localScale.x * clawX, EnemyGateLine);
+            if (blastWallFace != null)
+            {
+                point.y = transform.InverseTransformPoint(blastWallFace.bounds.max).y;
+                const float recoil = 0.19f;
+                if (wallRecoilTime <= 0f || wallRecoilStrength <= recoil)
+                {
+                    wallRecoilStrength = recoil;
+                    wallRecoilTime = WallRecoilDuration;
+                    ApplyWallRecoil();
+                }
+            }
+            // The claw scrapes along the wall edge; keep the chips in the contact plane.
+            var tint = new Color32(220, 210, 185, 205);
+            PlayImpactAccent(impactSpark, point, new Vector2(0.090f, 0.020f), new Vector2(-0.59f, 0.27f),
+                -19f, 0.14f, tint, 0.25f);
+            PlayImpactAccent(impactSpark, point, new Vector2(0.054f, 0.025f), new Vector2(0.46f, 0.39f),
+                37f, 0.15f, tint, 0.18f);
+            PlayImpactAccent(impactSpark, point, new Vector2(0.032f, 0.024f), new Vector2(0.24f, 0.16f),
+                15f, 0.12f, tint, 0.15f);
+            PlayBattleSound(wallHitClip, ref nextWallHitSound, 0.12f, 0.20f);
+        }
+
+        private void ApplyWallRecoil()
+        {
+            float remaining = wallRecoilTime / WallRecoilDuration;
+            float pulse = wallRecoilStrength * remaining * remaining * Mathf.Cos((1f - remaining) * 8f);
+            Transform wall = blastWallFace.transform;
+            wall.localPosition = intactWallPosition - Vector3.up * (0.10f * pulse);
+            wall.localScale = Vector3.Scale(intactWallScale, new Vector3(1f, 1f - pulse * 0.13f, 1f));
         }
 
         private void StartGateBreach()

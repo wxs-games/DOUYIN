@@ -7,9 +7,18 @@ namespace Douyin.Prototype
         private const int PrecisionCannon = 0;
         private const int MortarWeapon = 1;
         private const int SniperWeapon = 2;
-        private const float SniperChargeTime = 0.70f;
+        private const float SniperChargeTime = 0.62f;
+        private const float SniperRange = 12f;
+        private const float SniperFullChargeMargin = 0.46f;
+        private const float SniperFullChargeBossMultiplier = 1.30f;
         private const float SniperMinHold = 0.16f;
         private const float SniperReloadTime = 1f;
+        private bool UsesShortSniperCycle => (IsOpeningWave || IsSecondStage) && selectedWeapon == SniperWeapon;
+        private float SniperAimDuration => (UsesShortSniperCycle ? 0.42f : SniperChargeTime) /
+            (1f + 0.20f * Mathf.Min(UpgradeRank(Upgrade.SniperFocus, SniperWeapon), 5));
+        private float SniperReloadDuration => (UsesShortSniperCycle ? 0.60f : SniperReloadTime) /
+            (1f + 0.12f * Mathf.Min(UpgradeRank(Upgrade.SniperReload, SniperWeapon), 5) +
+            0.24f * UpgradeRank(Upgrade.Rate, SniperWeapon));
         private const float SniperMaxSpread = 12f;
         private const float SniperFireFrameRate = 24f;
         private const float SniperBoltDelay = 0.27f;
@@ -20,9 +29,13 @@ namespace Douyin.Prototype
         private SpriteRenderer sniperCarriage;
         private SpriteRenderer sniperDeck;
         private SpriteRenderer sniperAimLine;
+        private SpriteRenderer sniperChargeBand;
+        private SpriteRenderer sniperTwinAimLine;
         private SpriteRenderer sniperAimLeft;
         private SpriteRenderer sniperAimRight;
         private SpriteRenderer sniperTracer;
+        private SpriteRenderer sniperTracerBand;
+        private SpriteRenderer sniperTwinTracer;
         private SpriteRenderer sniperReticle;
         private Sprite sniperReticleArt;
         private SpriteRenderer sniperOrbView;
@@ -36,8 +49,15 @@ namespace Douyin.Prototype
         private AudioClip sniperLoadClip;
         private float sniperHeld;
         private float sniperCooldown;
+        private const float SniperTracerDuration = 0.11f;
         private float sniperTracerAge;
+        private Vector2 sniperTracerStart;
+        private Vector2 sniperTracerEnd;
+        private float sniperTracerWidth;
+        private bool sniperChargedTracer;
+        private Vector2 sniperTwinTracerOffset;
         private float nextSniperSound;
+        private float nextSniperImpactSound;
         private float nextSniperChargeSound;
         private float nextSniperLoadSound;
         private bool sniperAiming;
@@ -62,14 +82,18 @@ namespace Douyin.Prototype
             Sprite art = Resources.Load<Sprite>("DefenseArena/TrackedSniperScout") ?? square;
             sniperIdleArt = art;
             Sprite deck = Resources.Load<Sprite>("DefenseArena/TrackedSniperDeck") ?? square;
-            sniperDeck = Shape("Sniper tracked deck", deck, SniperOrigin + SniperDeckOffset,
+            sniperDeck = Shape("Sniper hover deck", deck, SniperOrigin + SniperDeckOffset,
                 new Vector2(1.04f / deck.bounds.size.x, 0.55f / deck.bounds.size.y) * FormationArtScale, Color.white, 6);
             sniperCarriage = Shape("Sniper scout", art, SniperOrigin,
                 Vector2.one * (1.66f * FormationArtScale / art.bounds.size.y), Color.white, 8);
             sniperAimLine = Shape("Sniper aim line", square, SniperOrigin, Vector2.one, Violet, 10);
+            sniperChargeBand = Shape("Sniper charged aim band", square, SniperOrigin, Vector2.one, Violet, 9);
+            sniperTwinAimLine = Shape("Sniper twin aim line", square, SniperOrigin, Vector2.one, Violet, 10);
             sniperAimLeft = Shape("Sniper spread left", square, SniperOrigin, Vector2.one, Violet, 10);
             sniperAimRight = Shape("Sniper spread right", square, SniperOrigin, Vector2.one, Violet, 10);
             sniperTracer = Shape("Sniper tracer", square, SniperOrigin, Vector2.one, Color.white, 11);
+            sniperTracerBand = Shape("Sniper charged tracer band", square, SniperOrigin, Vector2.one, Violet, 10);
+            sniperTwinTracer = Shape("Sniper twin tracer", square, SniperOrigin, Vector2.one, Color.white, 11);
             sniperReticleArt = MakeSniperReticle();
             sniperReticle = Shape("Sniper aim marker", sniperReticleArt, SniperOrigin, Vector2.one, Violet, 11);
             sniperOrbFrames = LoadSniperFrames("SniperOrb");
@@ -105,11 +129,19 @@ namespace Douyin.Prototype
             nextSniperLoadSound = 0f;
             sniperTracerAge = 0f;
             sniperTracer.enabled = false;
+            sniperTracerBand.enabled = false;
+            sniperChargedTracer = false;
+            sniperTwinTracer.enabled = false;
             CancelSniperAim();
         }
 
         private void RefreshWeaponUnlocks()
         {
+            bool cannonVisible = WeaponAvailableAt(PrecisionCannon, Wave) && pendingUnlockedWeapon != PrecisionCannon;
+            if (heavyTravelArt != null)
+                heavyTravelArt.enabled = cannonVisible;
+            if (platformShadow != null)
+                platformShadow.gameObject.SetActive(cannonVisible);
             mortarMount.gameObject.SetActive(MortarAvailable && pendingUnlockedWeapon != MortarWeapon);
             UpdateSniperArt();
         }
@@ -120,21 +152,22 @@ namespace Douyin.Prototype
                 !(IsDeploying(SniperWeapon) && IsWeaponReveal);
             sniperCarriage.enabled = visible;
             sniperDeck.enabled = visible;
-            int frame = (int)((SniperReloadTime - sniperCooldown) * SniperFireFrameRate);
+            int frame = (int)((SniperReloadDuration - sniperCooldown) * SniperFireFrameRate);
             sniperCarriage.sprite = sniperCooldown > 0f && frame < sniperFireFrames.Length
                 ? sniperFireFrames[frame] : sniperIdleArt;
-            sniperDeck.transform.localPosition = SniperOrigin + SniperDeckOffset + SniperDeploymentOffset;
+            Vector2 hover = Vector2.up * HoverBodyOffset(SniperWeapon);
+            sniperDeck.transform.localPosition = SniperOrigin + SniperDeckOffset + SniperDeploymentOffset + hover;
             Quaternion rotation = Quaternion.FromToRotation(Vector3.up, sniperFacing);
             sniperCarriage.transform.localRotation = rotation;
-            sniperCarriage.transform.localPosition = SniperPivot + SniperDeploymentOffset +
+            sniperCarriage.transform.localPosition = SniperPivot + SniperDeploymentOffset + hover +
                 sniperFacing * ((0.63f - sniperRecoil) * FormationArtScale);
             if (sniperCooldown > 0f && frame >= sniperFireFrames.Length)
             {
-                float reload = SniperReloadTime - sniperCooldown;
+                float reload = SniperReloadDuration - sniperCooldown;
                 if (sniperReloadFrames.Length > 0)
                 {
                     float firstReloadFrame = sniperFireFrames.Length / SniperFireFrameRate;
-                    float progress = Mathf.InverseLerp(firstReloadFrame, SniperReloadTime, reload);
+                    float progress = Mathf.InverseLerp(firstReloadFrame, SniperReloadDuration, reload);
                     int reloadFrame = Mathf.Min((int)(progress * sniperReloadFrames.Length), sniperReloadFrames.Length - 1);
                     sniperCarriage.sprite = sniperReloadFrames[reloadFrame];
                     return;
@@ -148,18 +181,20 @@ namespace Douyin.Prototype
 
         private void BeginSniperAim(Vector2 world)
         {
-            if (selectedWeapon != SniperWeapon || !SniperAvailable || IsDeploying(SniperWeapon) || sniperCooldown > 0f)
+            if (selectedWeapon != SniperWeapon || !SniperAvailable || IsDeploying(SniperWeapon))
                 return;
-            sniperAiming = true;
             sniperHeld = 0f;
             sniperChargeCue = false;
             sniperAimPoint = world;
+            sniperAiming = sniperCooldown <= 0f;
         }
 
         private void CancelSniperAim()
         {
             sniperAiming = false;
             sniperAimLine.enabled = false;
+            sniperChargeBand.enabled = false;
+            sniperTwinAimLine.enabled = false;
             sniperAimLeft.enabled = sniperAimRight.enabled = false;
             sniperReticle.enabled = false;
             sniperOrbView.enabled = false;
@@ -172,17 +207,35 @@ namespace Douyin.Prototype
         {
             float previousCooldown = sniperCooldown;
             sniperCooldown = Mathf.Max(0f, sniperCooldown - delta);
-            if (previousCooldown > SniperReloadTime - SniperBoltDelay &&
-                sniperCooldown <= SniperReloadTime - SniperBoltDelay)
-                PlayBattleSound(sniperLoadClip, ref nextSniperLoadSound, 0.35f, 0.34f);
+            if (previousCooldown > 0f && sniperCooldown <= 0f && dragPointer != NoPointer && dragSniperAim)
+                BeginSniperAim(sniperAimPoint);
+            if (previousCooldown > SniperReloadDuration - SniperBoltDelay &&
+                sniperCooldown <= SniperReloadDuration - SniperBoltDelay)
+                PlayBattleSound(sniperLoadClip, ref nextSniperLoadSound, 0.35f, WeaponSoundVolume(SniperWeapon, 0.34f));
             sniperTracerAge = Mathf.Max(0f, sniperTracerAge - delta);
             sniperTracer.enabled = sniperTracerAge > 0f;
-            sniperTracer.color = new Color(0.83f, 0.72f, 1f, Mathf.Clamp01(sniperTracerAge / 0.15f));
-            sniperRecoil = Mathf.MoveTowards(sniperRecoil, 0f, 1.1f * delta);
+            sniperTracerBand.enabled = sniperTracer.enabled && sniperChargedTracer;
+            sniperTwinTracer.enabled = sniperTracer.enabled && sniperTwinTracerOffset != Vector2.zero;
+            if (sniperTracer.enabled)
+            {
+                float remaining = sniperTracerAge / SniperTracerDuration;
+                Vector2 tail = Vector2.Lerp(sniperTracerEnd, sniperTracerStart, remaining * remaining);
+                Color tracer = Color.Lerp(WeaponAccent[SniperWeapon], Color.white, remaining * 0.65f);
+                tracer.a = remaining;
+                float width = sniperTracerWidth * Mathf.Lerp(0.35f, 1f, remaining);
+                DrawSniperLine(sniperTracer, tail, sniperTracerEnd, width, tracer);
+                if (sniperTracerBand.enabled)
+                    DrawSniperLine(sniperTracerBand, tail, sniperTracerEnd, SniperFullChargeMargin * 2f,
+                        WithOpacity(tracer, remaining * 0.32f));
+                if (sniperTwinTracer.enabled)
+                    DrawSniperLine(sniperTwinTracer, tail + sniperTwinTracerOffset, sniperTracerEnd + sniperTwinTracerOffset,
+                        width * 0.75f, tracer);
+            }
+            sniperRecoil = Mathf.MoveTowards(sniperRecoil, 0f, 2.6f * delta);
             if (!sniperAiming)
             {
                 if (sniperRecoil <= 0f &&
-                    SniperReloadTime - sniperCooldown >= sniperFireFrames.Length / SniperFireFrameRate)
+                    SniperReloadDuration - sniperCooldown >= sniperFireFrames.Length / SniperFireFrameRate)
                     sniperFacing = Vector2.up;
                 UpdateSniperArt();
                 return;
@@ -191,6 +244,8 @@ namespace Douyin.Prototype
             if (!TrySniperDirection(out Vector2 direction))
             {
                 sniperAimLine.enabled = false;
+                sniperChargeBand.enabled = false;
+                sniperTwinAimLine.enabled = false;
                 sniperAimLeft.enabled = sniperAimRight.enabled = false;
                 sniperReticle.enabled = false;
                 sniperOrbView.enabled = false;
@@ -199,34 +254,64 @@ namespace Douyin.Prototype
                 return;
             }
 
-            sniperHeld += delta;
+            sniperHeld += Mathf.Max(0f, delta - previousCooldown);
             if (!sniperChargeCue)
             {
                 sniperChargeCue = true;
                 PlayBattleSound(sniperChargeClip, ref nextSniperChargeSound, 0.35f, 0.38f);
             }
-            Vector2 end = SniperPivot + direction * 12f;
+            Vector2 end = SniperPivot + direction * SniperRange;
             sniperFacing = direction;
             UpdateSniperArt();
-            Enemy target = FindSniperTarget(SniperPivot, end);
-            Vector2 marker = target != null ? SniperTargetCenter(target) : sniperAimPoint;
-            float charge = Mathf.Clamp01(sniperHeld / SniperChargeTime);
+            float charge = Mathf.Clamp01(sniperHeld / SniperAimDuration);
+            bool fullyCharged = charge >= 1f;
+            Enemy target = FindSniperTarget(SniperPivot, end, fullyCharged ? SniperFullChargeMargin : 0f);
+            bool counterAim = false;
+            if (fullyCharged)
+            {
+                foreach (Enemy enemy in enemies)
+                {
+                    if (!CanWeakenSlam(enemy) || !TrySniperIntersection(enemy, SniperPivot, direction, SniperRange, out _))
+                        continue;
+                    target = enemy;
+                    counterAim = HitsSlamWeakPoint(enemy, SniperPivot, direction);
+                    break;
+                }
+            }
+            bool showWeakPoint = target != null && IsGuardedStageBoss(target) && CanWeakenSlam(target);
+            Vector2 marker = showWeakPoint ? BossGuardWeakPoint(target) :
+                target != null ? SniperTargetCenter(target) : sniperAimPoint;
             UpdateSniperChargeArt(direction, charge);
-            DrawSniperLine(sniperAimLine, SniperMuzzle(direction), end, 0.020f + charge * 0.012f,
-                new Color(0.78f, 0.59f, 1f, 0.54f + charge * 0.32f));
+            Color aim = counterAim ? Amber : WeaponAccent[SniperWeapon];
+            aim.a = 0.54f + charge * 0.32f;
+            DrawSniperLine(sniperAimLine, SniperMuzzle(direction), end, 0.020f + charge * 0.012f, aim);
+            sniperChargeBand.enabled = fullyCharged;
+            if (fullyCharged)
+                DrawSniperLine(sniperChargeBand, SniperMuzzle(direction), end, SniperFullChargeMargin * 2f,
+                    WithOpacity(aim, 0.20f));
+            sniperTwinAimLine.enabled = UpgradeRank(Upgrade.Twin, SniperWeapon) > 0;
+            if (sniperTwinAimLine.enabled)
+            {
+                Vector2 offset = SniperTwinOffset(direction);
+                DrawSniperLine(sniperTwinAimLine, SniperMuzzle(direction) + offset, end + offset, 0.018f, aim);
+            }
             float spread = SniperSpread(charge);
             sniperAimLeft.enabled = sniperAimRight.enabled = spread > 0.01f;
             if (sniperAimLeft.enabled)
             {
                 Vector2 muzzle = SniperMuzzle(direction);
-                Color edge = new Color(0.82f, 0.66f, 1f, 0.70f);
-                DrawSniperLine(sniperAimLeft, muzzle, muzzle + (Vector2)(Quaternion.Euler(0f, 0f, spread) * direction) * 12f, 0.025f, edge);
-                DrawSniperLine(sniperAimRight, muzzle, muzzle + (Vector2)(Quaternion.Euler(0f, 0f, -spread) * direction) * 12f, 0.025f, edge);
+                Color edge = Color.Lerp(WeaponAccent[SniperWeapon], Color.white, 0.16f);
+                edge.a = 0.70f;
+                DrawSniperLine(sniperAimLeft, muzzle, muzzle + (Vector2)(Quaternion.Euler(0f, 0f, spread) * direction) * SniperRange, 0.025f, edge);
+                DrawSniperLine(sniperAimRight, muzzle, muzzle + (Vector2)(Quaternion.Euler(0f, 0f, -spread) * direction) * SniperRange, 0.025f, edge);
             }
             sniperReticle.enabled = true;
             sniperReticle.transform.localPosition = marker;
-            sniperReticle.transform.localScale = Vector3.one * Mathf.Lerp(0.44f, 0.34f, charge);
-            sniperReticle.color = target != null && spread <= 0.01f ? Amber : Violet;
+            float readyFlash = fullyCharged ? 1f - Mathf.Clamp01((sniperHeld - SniperAimDuration) / 0.16f) : 0f;
+            sniperReticle.transform.localScale = Vector3.one * (Mathf.Lerp(0.44f, 0.34f, charge) + 0.08f * readyFlash);
+            Color reticleColor = counterAim || !showWeakPoint && target != null && fullyCharged
+                ? Amber : WeaponAccent[SniperWeapon];
+            sniperReticle.color = Color.Lerp(reticleColor, Color.white, readyFlash);
         }
 
         private static float SniperSpread(float charge) => SniperMaxSpread * (1f - charge);
@@ -253,7 +338,7 @@ namespace Douyin.Prototype
 
         private Vector2 SniperMuzzle(Vector2 direction)
         {
-            return SniperPivot + direction * (1.43f * FormationArtScale);
+            return SniperPivot + direction * (1.43f * FormationArtScale) + Vector2.up * HoverBodyOffset(SniperWeapon);
         }
 
         private void UpdateSniperChargeArt(Vector2 direction, float charge)
@@ -286,7 +371,7 @@ namespace Douyin.Prototype
             if (!firing || !TrySniperDirection(out Vector2 direction))
                 return;
 
-            float charge = Mathf.Clamp01(sniperHeld / SniperChargeTime);
+            float charge = Mathf.Clamp01(sniperHeld / SniperAimDuration);
             float spread = SniperSpread(charge);
             Vector2 shotDirection = spread > 0f ? Quaternion.Euler(0f, 0f, Random.Range(-spread, spread)) * direction : direction;
             FireSniper(shotDirection, charge);
@@ -307,7 +392,8 @@ namespace Douyin.Prototype
             {
                 Vector2 target = SniperTargetCenter(enemy);
                 Vector2 offset = target - SniperPivot;
-                if (enemy.Health <= 0f || target.y > PortraitCameraSize - 1f || offset.y < 0.8f || offset.sqrMagnitude > 144f)
+                if (enemy.Health <= 0f || enemy.Type == EnemyType.BuildCarrier || target.y > PortraitCameraSize - 1f ||
+                    offset.y < 0.8f || offset.sqrMagnitude > SniperRange * SniperRange)
                     continue;
                 float score = (IsLargeEnemy(enemy.Type) ? 5f : 0f) - offset.magnitude;
                 if (score > bestScore)
@@ -320,36 +406,114 @@ namespace Douyin.Prototype
             if (best == null)
                 return;
 
-            sniperSupportDelay = SniperSupportInterval;
-            FireSniper((SniperTargetCenter(best) - SniperPivot).normalized, 0.40f);
+            float interval = selectedWeapon == PrecisionCannon ? 5.5f : SniperSupportInterval;
+            sniperSupportDelay = interval / (1f + 0.24f * UpgradeRank(Upgrade.Rate, SniperWeapon));
+            FireSniper((SniperTargetCenter(best) - SniperPivot).normalized, 1f);
         }
 
         private void FireSniper(Vector2 direction, float charge)
         {
-            sniperCooldown = SniperReloadTime;
+#if UNITY_EDITOR
+            CountTraceShot(SniperWeapon);
+            if (selectedWeapon == SniperWeapon)
+                campaignAudit?.CountProfilePointerShot(SniperWeapon, direction, charge >= 1f);
+#endif
+            sniperCooldown = SniperReloadDuration;
             sniperFacing = direction;
-            sniperRecoil = 0.15f;
+            sniperRecoil = 0.38f;
             UpdateSniperArt();
-            Vector2 end = SniperPivot + direction * 12f;
-            Enemy target = FindSniperTarget(SniperPivot, end);
-            if (target != null)
+            Vector2 start = SniperPivot;
+            Vector2 end = start + direction * SniperRange;
+            int twinRank = UpgradeRank(Upgrade.Twin, SniperWeapon);
+            Vector2 twinOffset = twinRank > 0 ? SniperTwinOffset(direction) : Vector2.zero;
+            float twinDamage = twinRank > 0 ? TwinShotMultiplier(twinRank) : 0f;
+            float baseDamage = Mathf.Lerp(65f, 145f, charge) + 8f * UpgradeRank(Upgrade.Power, SniperWeapon) +
+                5f * UpgradeRank(Upgrade.Mortar, SniperWeapon);
+            int chill = UpgradeRank(Upgrade.Chill, SniperWeapon);
+            int stagger = Mathf.Min(UpgradeRank(Upgrade.SniperStagger, SniperWeapon), 5);
+            bool manual = selectedWeapon == SniperWeapon;
+            bool fullyCharged = manual && charge >= 1f;
+            bool quickShot = manual && !fullyCharged;
+            Enemy quickTarget = quickShot ? FindSniperTarget(start, end, 0f) : null;
+            Enemy quickTwinTarget = quickShot && twinRank > 0
+                ? FindSniperTarget(start + twinOffset, end + twinOffset, 0f)
+                : null;
+            float damageScale = WeaponDamageScale(SniperWeapon);
+            int hitCount = 0;
+            foreach (Enemy target in enemies)
             {
-                end = SniperTargetCenter(target);
-                float damage = Mathf.Lerp(65f, 145f, charge) + 8f * upgradeRanks[(int)Upgrade.Power];
-                float armorMultiplier = target.Type == EnemyType.Boss || target.Type == EnemyType.Colossus ? 3f :
-                    IsLargeEnemy(target.Type) ? 1.9f : 1f;
-                Hit(target, IsFastEnemy(target.Type) ? target.Health : damage * armorMultiplier);
+                bool primary = quickShot ? target == quickTarget :
+                    TrySniperIntersection(target, start, direction, SniperRange, out _,
+                        fullyCharged ? SniperFullChargeMargin : 0f);
+                bool secondary = twinRank > 0 &&
+                    (quickShot ? target == quickTwinTarget :
+                        TrySniperIntersection(target, start + twinOffset, direction, SniperRange, out _));
+                if (!primary && !secondary)
+                    continue;
+
+                bool boss = target.Type == EnemyType.Boss || target.Type == EnemyType.Colossus;
+                float damage = target.Health;
+                if (!fullyCharged || boss || target.Type == EnemyType.BuildCarrier)
+                {
+                    damage = boss ? baseDamage * 3f *
+                        (1f + 0.17f * Mathf.Min(UpgradeRank(Upgrade.SniperHunter, SniperWeapon), 6)) : baseDamage;
+                    if (target.Health <= target.MaxHealth * 0.30f)
+                        damage *= 1f + 0.25f * Mathf.Min(UpgradeRank(Upgrade.SniperFinish, SniperWeapon), 6);
+                    float primaryScale = fullyCharged && boss ? SniperFullChargeBossMultiplier : 1f;
+                    if (fullyCharged && target.Type == EnemyType.BuildCarrier)
+                        primaryScale = 1.25f;
+                    damage *= (primary ? primaryScale : 0f) + (secondary ? twinDamage : 0f);
+                }
+
+                if (fullyCharged && primary && CanWeakenSlam(target) &&
+                    TrySniperIntersection(target, start, direction, SniperRange, out _) &&
+                    HitsSlamWeakPoint(target, start, direction))
+                {
+                    TryBreakBossGuard(target);
+                    target.SlamWeakened = true;
+                }
+                DamageEnemy(target, damage * damageScale, chill, direction, 1f + stagger * 0.13f);
+                target.SlowTime = Mathf.Max(target.SlowTime, stagger * 0.22f);
+                if (hitCount++ < 4 || boss)
+                {
+                    Vector2 impact = SniperTargetCenter(target);
+                    PlayBattleEffect(heavyShotEffect, impact, Mathf.Clamp(target.Size * 0.8f, 0.92f, 1.8f), 42f,
+                        waitForWaveEnd: true);
+                    PlayImpactSparks(impact, direction, 1.35f, WeaponAccent[SniperWeapon], boss ? 6 : 2);
+                }
+            }
+            if (hitCount > 0)
+            {
+                PlayBattleSound(heavyImpactClip ?? metalImpactClip, ref nextSniperImpactSound, 0.10f, WeaponSoundVolume(SniperWeapon, 0.62f));
                 RemoveDefeatedEnemies();
             }
             Vector2 muzzle = SniperMuzzle(direction);
             PlayBattleEffect(sniperFlashFrames, muzzle, 0.95f + charge * 0.32f, 32f);
             if (Vector2.Dot(end - muzzle, direction) > 0f)
             {
-                DrawSniperLine(sniperTracer, muzzle, end, 0.040f + charge * 0.025f, Color.white);
-                sniperTracerAge = 0.15f;
+                sniperTracerStart = muzzle;
+                sniperTracerEnd = end;
+                sniperTracerWidth = 0.045f + charge * 0.025f;
+                sniperTracerAge = SniperTracerDuration;
+                sniperChargedTracer = fullyCharged;
+                sniperTwinTracerOffset = twinOffset;
+                DrawSniperLine(sniperTracer, muzzle, end, sniperTracerWidth, Color.white);
+                sniperTracerBand.enabled = fullyCharged;
+                if (fullyCharged)
+                    DrawSniperLine(sniperTracerBand, muzzle, end, SniperFullChargeMargin * 2f,
+                        WithOpacity(WeaponAccent[SniperWeapon], 0.35f));
+                sniperTwinTracer.enabled = twinRank > 0;
+                if (sniperTwinTracer.enabled)
+                    DrawSniperLine(sniperTwinTracer, muzzle + twinOffset, end + twinOffset,
+                        sniperTracerWidth * 0.75f, Color.white);
             }
-            PlayBattleSound(sniperShotClip ?? turretShotClip, ref nextSniperSound, 0.3f, 0.74f);
+            if (selectedWeapon == SniperWeapon)
+                KickImpactCamera(-direction, hitCount > 0 ? 0.080f : 0.046f, 0.16f);
+            PlayBattleSound(sniperShotClip ?? turretShotClip, ref nextSniperSound, 0.3f, WeaponSoundVolume(SniperWeapon, 0.74f));
         }
+
+        private Vector2 SniperTwinOffset(Vector2 direction) =>
+            new Vector2(direction.y, -direction.x) * (SniperPivot.x > 0f ? -0.72f : 0.72f);
 
         private static void DrawSniperLine(SpriteRenderer view, Vector2 start, Vector2 end, float width, Color color)
         {
@@ -363,32 +527,53 @@ namespace Douyin.Prototype
 
         private Vector2 SniperTargetCenter(Enemy enemy)
         {
-            Vector2 center = enemy.Position;
+            Vector2 center = EnemyAimPoint(enemy);
             if (enemy.Type == EnemyType.Colossus)
                 center.y = Mathf.Min(center.y - enemy.Size * 0.30f, PortraitCameraSize - 0.7f);
             return center;
         }
 
-        private Enemy FindSniperTarget(Vector2 start, Vector2 end)
+        private Vector2 BossGuardWeakPoint(Enemy enemy) =>
+            SniperTargetCenter(enemy) + new Vector2(enemy.Size * 0.35f, enemy.Size * 0.18f);
+
+        private bool HitsSlamWeakPoint(Enemy enemy, Vector2 start, Vector2 direction)
+        {
+            if (!IsGuardedStageBoss(enemy))
+                return true;
+
+            Vector2 offset = BossGuardWeakPoint(enemy) - start;
+            return Mathf.Abs(offset.x * direction.y - offset.y * direction.x) <= 0.18f;
+        }
+
+        private Enemy FindSniperTarget(Vector2 start, Vector2 end, float extraWidth)
         {
             Enemy nearest = null;
             float nearestDistance = Vector2.Distance(start, end);
             Vector2 direction = (end - start).normalized;
             foreach (Enemy enemy in enemies)
             {
-                if (enemy.Health <= 0f)
-                    continue;
-                Vector2 offset = SniperTargetCenter(enemy) - start;
-                float projection = Vector2.Dot(offset, direction);
-                if (projection <= 0f || projection > nearestDistance)
-                    continue;
-                float radius = Mathf.Min(enemy.Size * 0.43f + 0.12f, 1.65f);
-                if ((offset - direction * projection).sqrMagnitude > radius * radius)
+                if (!TrySniperIntersection(enemy, start, direction, nearestDistance, out float projection, extraWidth))
                     continue;
                 nearestDistance = projection;
                 nearest = enemy;
             }
             return nearest;
+        }
+
+        private bool TrySniperIntersection(Enemy enemy, Vector2 start, Vector2 direction, float range,
+            out float projection, float extraWidth = 0f)
+        {
+            projection = 0f;
+            if (enemy.Health <= 0f || (enemy.Type == EnemyType.BuildCarrier && selectedWeapon != SniperWeapon))
+                return false;
+
+            Vector2 offset = SniperTargetCenter(enemy) - start;
+            projection = Vector2.Dot(offset, direction);
+            if (projection <= 0f || projection > range)
+                return false;
+            float radius = Mathf.Min(enemy.Size * 0.43f + (UsesShortSniperCycle ? 0.34f : 0.12f), 1.65f);
+            radius += extraWidth;
+            return (offset - direction * projection).sqrMagnitude <= radius * radius;
         }
     }
 }
